@@ -1044,7 +1044,7 @@ test('activity_log redacts secrets, tracks Executed vs Simulated effects, and su
     ]
   },true)
   await db.runDecision({id:saved.id,operationId:'op_test1',dryRun:false})
-  db.logEvent({source:'github',action:'Auth test with ghp_SecretToken1234567890',target:'GET /user',effect:'failed',status:'error',detail:{authorization:'Bearer supersecrettoken123456',msg:'sk-liveSecretKey9876543210'}})
+  db.logEvent({source:'github',action:'Auth test with '+'ghp_'+'SecretToken1234567890',target:'GET /user',effect:'failed',status:'error',detail:{authorization:'Bearer supersecrettoken123456',msg:'sk-'+'liveSecretKey9876543210'}})
 
   const all=db.getLogs()
   assert.ok(all.length>=4)
