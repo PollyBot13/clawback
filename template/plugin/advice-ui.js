@@ -1,0 +1,238 @@
+// Quiet-UI OpenClaw advice inset rendered at the TOP of the Right panel on BOTH
+// single-thread (#case) and multi-thread (#group) screens (promotes Discuss in OpenClaw ↗
+// and Verify against main ↗ + re-evaluation with live test findings; zero PR-launch CTA in Inbox).
+import {adviseCaseControl,adviseSingle,expandSeedControl} from './brief.js'
+import {startBackgroundJob} from './jobs-ui.js'
+import {renderInlineModelSwitcher} from './model-picker.js'
+import {button,details,el,reviewChatButton,stamp,verifyChatButton} from './view.js'
+import {formatCloseReason} from './workflow.js'
+
+const OUTCOME_TEXT={
+  'Open superseding PR':'Superseding PR in Follow-up',
+  'Adopt PR':'Build on candidate PR in Follow-up',
+  'Work on new PR':'New PR in Follow-up',
+  'Close cluster':'Close cluster',
+  'Request evidence':'Ask authors',
+  'Split scope':'Split leftover scope',
+  'Keep open':'Track in Follow-up'
+}
+
+function recTone(kind,advice,outcomeLabel){
+  const txt=String(kind==='group'?(advice?.outcome||outcomeLabel||''):(outcomeLabel||advice?.action||'')).toLowerCase()
+  if(/superseding pr|adopt pr|new pr|review|work on pr/.test(txt))return 'pr'
+  if(/close|fixed|duplicate|not planned/.test(txt))return 'close'
+  if(/ask|request|split/.test(txt))return 'wait'
+  return 'info'
+}
+
+export function prCueFor(item,advice){
+  if(!item||item.type!=='PR'||!advice?.prStrategy?.prs?.length)return ''
+  const row=advice.prStrategy.prs.find(r=>r.id===item.id)
+  if(!row)return ''
+  if(row.status==='candidate')return 'Candidate PR'
+  if(row.status==='supersede')return row.closeRef?'Supersede ('+row.closeRef+')':'Reusable fix · salvage'
+  if(row.status==='partial')return 'Partial coverage'
+  if(row.status==='close')return row.closeCategory?formatCloseReason(row.closeCategory,row.closeRef):'Off-topic · close PR'
+  return ''
+}
+
+function renderMainCheckLine(box,mc){
+  if(!mc)return
+  const parts=[]
+  if(mc.mainSha)parts.push('Checked against '+(mc.defaultBranch||'main')+' ('+mc.mainSha+')')
+  const dirty=(mc.prChecks||[]).filter(p=>p.mergeable===false||p.mergeableState==='dirty')
+  const behind=(mc.prChecks||[]).filter(p=>Number.isFinite(p.behindBy)&&p.behindBy>0)
+  if(dirty.length)parts.push(dirty.map(p=>'#'+p.id).join(', ')+' has merge conflicts')
+  else if(behind.length)parts.push(behind.map(p=>'#'+p.id+' ('+p.behindBy+' behind)').join(', '))
+  if(mc.recentMerged?.length){
+    parts.push('Recent merged on main: '+mc.recentMerged.slice(0,3).map(m=>'#'+m.id).join(', '))
+  }
+  if(parts.length)el(box,'p',parts.join(' · '),'main-check-line')
+}
+
+function appendInlineMarkdown(parent,text){
+  const re=/(\*\*[^*]+\*\*|`[^`]+`)/g
+  let last=0, m
+  while((m=re.exec(text))!==null){
+    if(m.index>last)parent.append(text.slice(last,m.index))
+    const tok=m[0]
+    if(tok.startsWith('**'))el(parent,'strong',tok.slice(2,-2))
+    else el(parent,'code',tok.slice(1,-1))
+    last=m.index+tok.length
+  }
+  if(last<text.length)parent.append(text.slice(last))
+}
+
+function renderFormattedSummary(parent,md){
+  const box=el(parent,'div',null,'verify-preview')
+  const lines=String(md||'').replace(/\r\n/g,'\n').split('\n')
+  let inCode=false, codeLines=[], ul=null
+  const flushUl=()=>{ul=null}
+  for(const raw of lines){
+    const trimmed=raw.trim()
+    if(trimmed.startsWith('```')){
+      flushUl()
+      if(inCode){
+        el(box,'pre',codeLines.join('\n'))
+        codeLines=[]
+        inCode=false
+      }else{
+        inCode=true
+      }
+      continue
+    }
+    if(inCode){codeLines.push(raw);continue}
+    if(!trimmed){flushUl();continue}
+    if(/^[-*•]\s+/.test(trimmed)){
+      if(!ul)ul=el(box,'ul')
+      const li=el(ul,'li')
+      appendInlineMarkdown(li,trimmed.replace(/^[-*•]\s+/,''))
+      continue
+    }
+    flushUl()
+    const p=el(box,'p')
+    appendInlineMarkdown(p,trimmed)
+  }
+  if(inCode&&codeLines.length)el(box,'pre',codeLines.join('\n'))
+  return box
+}
+
+function renderVerificationDrawer(box,{state,kind,adviseInput,onAdviseReady,verification,chatTarget,hasVerifySession}){
+  const hasSaved=Boolean(verification?.summary)
+  const det=details(box,hasSaved?'Live verification findings ('+stamp(verification.at)+')':'Verification findings & manual re-evaluate')
+  det.classList.add('verify-attach')
+  const preview=hasSaved?renderFormattedSummary(det,verification.summary):null
+  const area=el(det,'textarea')
+  area.rows=5
+  area.setAttribute('aria-label','Verification findings from OpenClaw')
+  area.placeholder='Paste or edit verification findings (e.g. checked commit, repro yes/no, key evidence)…'
+  area.value=verification?.summary||''
+  area.hidden=hasSaved
+  const bar=el(det,'div',null,'verify-attach-actions')
+  if(hasSaved){
+    const editBtn=button(bar,'Edit findings',()=>{
+      const editing=area.hidden
+      area.hidden=!editing
+      if(preview)preview.hidden=editing
+      editBtn.textContent=editing?'Preview findings':'Edit findings'
+      if(editing)area.focus()
+    },'inline-action')
+    void editBtn
+  }
+  const makeInput=()=>{
+    const base=typeof adviseInput==='function'?adviseInput():adviseInput
+    const summary=area.value.trim()
+    if(!summary)throw Error('Paste verification findings from your OpenClaw session first.')
+    return {...base,verification:summary}
+  }
+  if(kind==='group'){
+    adviseCaseControl(bar,makeInput,onAdviseReady,{label:'Re-evaluate with test results',cls:'btn-neutral'})
+  }else{
+    adviseSingle(bar,makeInput,onAdviseReady,{label:'Re-evaluate with test results',cls:'btn-neutral'})
+  }
+  if(chatTarget){
+    verifyChatButton(bar,state,{...chatTarget,label:hasVerifySession?'Open verify chat ↗':'Verify interactively in chat ↗',cls:'inline-action'})
+  }
+  return det
+}
+
+function backgroundVerifyButton(parent,state,kind,chatTarget){
+  if(!state||state.example||!chatTarget)return null
+  return button(parent,'Verify against main',async()=>{
+    await startBackgroundJob({
+      kind:'verify',
+      targetKind:kind,
+      id:chatTarget.id,
+      key:chatTarget.key
+    })
+  },'inline-action')
+}
+
+export function renderUnifiedAdviceCard(parent,{
+  state,
+  kind,
+  advice,
+  outcomeLabel,
+  stale=false,
+  emptyText,
+  adviseInput,
+  onAdviseReady,
+  chatTarget,
+  expandConfig=null,
+  verification=null
+}){
+  if(state?.example)return null
+  const box=el(parent,'section',null,'quiet-inset advice-card')
+  const vKey=chatTarget?('verify:'+chatTarget.kind+':'+(chatTarget.kind==='thread'?chatTarget.key:chatTarget.id)):''
+  const hasVerifySession=Boolean(vKey&&state.verifySessions?.[vKey])
+  let verifyDrawer=null
+
+  if(advice){
+    const head=el(box,'div',null,'quiet-inset-head')
+    el(head,'h2',kind==='group'?'OpenClaw closure plan':'OpenClaw advice')
+    let recValue=kind==='group'?(OUTCOME_TEXT[advice.outcome]||outcomeLabel||''):(outcomeLabel||'')
+    if(kind==='group'&&advice.outcome==='Close cluster'&&advice.closeCategory){
+      recValue='Close · '+formatCloseReason(advice.closeCategory,advice.closeRef)
+    }
+    if(recValue){
+      const rec=el(box,'div',null,'advice-rec-banner')
+      rec.dataset.tone=recTone(kind,advice,recValue)
+      el(rec,'span','Recommended','advice-rec-tag')
+      el(rec,'strong',recValue,'advice-rec-text')
+    }
+    if(stale)el(box,'p','Thread updated since this assessment — refresh advice to recheck.','guard')
+    if(advice.summary)el(box,'p',advice.summary)
+    if(advice.reason&&advice.reason!==advice.summary)el(box,'p',advice.reason,'note')
+    if(advice.prStrategy?.summary&&advice.prStrategy.summary!==advice.reason){
+      el(box,'p',advice.prStrategy.summary,'note')
+    }
+    renderMainCheckLine(box,advice.mainCheck)
+    if(advice.unknowns?.length){
+      const ul=el(box,'ul',null,'advice-unknowns')
+      for(const u of advice.unknowns.slice(0,2))el(ul,'li',u)
+    }
+    if(advice.splitHint?.title){
+      el(box,'p','Suggested split issue: '+advice.splitHint.title,'note')
+    }
+    const act=el(box,'div',null,'advice-card-actions')
+    if(kind==='group'){
+      adviseCaseControl(act,adviseInput,onAdviseReady,{label:'Refresh advice',cls:'inline-action'})
+    }else{
+      adviseSingle(act,adviseInput,onAdviseReady,{label:'Refresh advice',cls:'inline-action'})
+    }
+    if(expandConfig){
+      expandSeedControl(act,expandConfig.inputFn,expandConfig.onReady,{label:expandConfig.label||'Expand related threads',cls:'inline-action'})
+    }
+    if(chatTarget){
+      reviewChatButton(act,state,{...chatTarget,label:'Discuss in OpenClaw ↗'})
+      backgroundVerifyButton(act,state,kind,chatTarget)
+    }
+    verifyDrawer=renderVerificationDrawer(box,{state,kind,adviseInput,onAdviseReady,verification,chatTarget,hasVerifySession})
+    const foot=el(box,'div',null,'advice-card-foot')
+    el(foot,'span','Generated by '+(advice.model||'OpenClaw default')+' · '+stamp(advice.at),'note')
+    renderInlineModelSwitcher(foot,state,{prefix:'Next run: '})
+    return box
+  }
+
+  const head=el(box,'div',null,'quiet-inset-head')
+  el(head,'h2',kind==='group'?'OpenClaw closure plan':'OpenClaw advice')
+  el(box,'p',emptyText,'note')
+  const act=el(box,'div',null,'advice-card-actions')
+  if(kind==='group'){
+    adviseCaseControl(act,adviseInput,onAdviseReady,{label:'Get OpenClaw advice',cls:'btn-neutral'})
+  }else{
+    adviseSingle(act,adviseInput,onAdviseReady,{label:'Get OpenClaw advice',cls:'btn-neutral'})
+  }
+  if(expandConfig){
+    expandSeedControl(act,expandConfig.inputFn,expandConfig.onReady,{label:expandConfig.label||'Expand related threads',cls:'inline-action'})
+  }
+  if(chatTarget){
+    reviewChatButton(act,state,{...chatTarget,label:'Discuss in OpenClaw ↗'})
+    backgroundVerifyButton(act,state,kind,chatTarget)
+  }
+  verifyDrawer=renderVerificationDrawer(box,{state,kind,adviseInput,onAdviseReady,verification,chatTarget,hasVerifySession})
+  const foot=el(box,'div',null,'advice-card-foot')
+  el(foot,'span','Not assessed yet','note')
+  renderInlineModelSwitcher(foot,state,{prefix:'Model: '})
+  return box
+}

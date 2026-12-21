@@ -1,0 +1,113 @@
+{
+  "id": "clawback",
+  "name": "Clawback",
+  "description": "Maintainer decision desk for GitHub issues & PRs: cluster related threads, compare policy options, verify against main, track Follow-up, and link superseding PRs.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "dataDir": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "additionalProperties": false
+  },
+  "uiHints": {
+    "dataDir": {
+      "label": "Data Directory",
+      "help": "Optional directory for the Clawback multi-repo SQLite register (defaults to <stateDir>/clawback). Set to match CLAWBACK_DIR when running a standalone Portal."
+    }
+  },
+  "contracts": {
+    "tools": [
+      "clawback_queue",
+      "clawback_propose",
+      "clawback_review",
+      "clawback_recall",
+      "clawback_link_pr"
+    ]
+  },
+  "dashboard": {
+    "dataBindings": [
+      {
+        "id": "queue",
+        "method": "clawback.queue",
+        "description": "Read active repository inbox, grouped cases, follow-ups, and saved decisions"
+      },
+      {
+        "id": "recall",
+        "method": "clawback.recall",
+        "description": "Search prior recorded decisions and explicit exceptions by symptom, component, or thread ID"
+      }
+    ],
+    "actionVerbs": [
+      {
+        "id": "record",
+        "method": "clawback.record",
+        "description": "Record a local maintainer decision. Set maintainer to true for an explicit human choice with advisory checks.",
+        "paramShape": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "version",
+            "action"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "version": {
+              "type": "integer"
+            },
+            "action": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "category": {
+              "type": "string"
+            },
+            "reply": {
+              "type": "string"
+            },
+            "evidence": {
+              "type": "string"
+            },
+            "next": {
+              "type": "string"
+            },
+            "due": {
+              "type": "string"
+            },
+            "verdict": {
+              "type": "string"
+            },
+            "head": {
+              "type": "string"
+            },
+            "pr": {
+              "type": "integer"
+            },
+            "maintainer": {
+              "type": "boolean"
+            },
+            "revise": {
+              "type": "boolean"
+            },
+            "base": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

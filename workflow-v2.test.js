@@ -1,0 +1,1791 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {chmodSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+import {desk} from './template/plugin/queue.js'
+import {buildCustomThemeCss,importTweakcnTheme,normalizeTweakcnUrl} from './template/plugin/custom-theme.js'
+import {privateReader,privateWriter} from './template/plugin/private.js'
+import {marker} from './template/plugin/execute.js'
+import plugin from './template/plugin/index.js'
+
+const repo='sandbox/clawback-test'
+const headA='a'.repeat(40), headB='b'.repeat(40), baseSha='c'.repeat(40)
+
+function makeFeed(){
+  const issues=new Map([
+    [1,{number:1,title:'Use a blue New session button',state:'open',locked:false,labels:[],body:'I want a blue button.',updated_at:'2026-12-01T00:00:00Z',created_at:'2026-11-01T00:00:00Z',comments:0}],
+    [2,{number:2,title:'Override the button color',state:'open',locked:false,labels:[],body:'Sets blue.',updated_at:'2026-12-01T00:00:00Z',created_at:'2026-11-02T00:00:00Z',comments:0,pull_request:{}}],
+    [3,{number:3,title:'Keyboard focus disappears on Tab',state:'open',locked:false,labels:[],body:'Tab skips New session.',updated_at:'2026-12-01T00:00:00Z',created_at:'2026-11-03T00:00:00Z',comments:0}]
+  ])
+  const comments=new Map([[1,[]],[2,[]],[3,[]]])
+  const prHeads=new Map([[2,headA]])
+  const writes=[]
+  let failNextClose=false
+
+  const reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,private:true,default_branch:'main',permissions:{push:true}}
+    if(path.startsWith('search/issues?'))return {items:[...issues.values()],total_count:issues.size}
+    let m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments/)
+    if(m)return comments.get(Number(m[1]))||[]
+    m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)
+    if(m)return issues.get(Number(m[1]))
+    m=path.match(/^repos\/[^/]+\/[^/]+\/pulls\/(\d+)$/)
+    if(m){
+      const id=Number(m[1])
+      return {number:id,state:issues.get(id).state,head:{sha:prHeads.get(id)},base:{sha:baseSha,repo:{full_name:repo}}}
+    }
+    throw Error('Unexpected read '+path)
+  }
+  const writeApi=async(method,path,body)=>{
+    writes.push({method,path,body})
+    let m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/)
+    if(method==='POST'&&m){
+      const id=Number(m[1])
+      const entry={id:100+writes.length,body:body.body,html_url:'https://github.com/'+repo+'/issues/'+id+'#issuecomment-'+(100+writes.length),created_at:'2026-12-19T10:00:00Z'}
+      comments.get(id).push(entry)
+      return entry
+    }
+    m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)
+    if(method==='PATCH'&&m){
+      if(failNextClose){failNextClose=false;throw Error('Simulated 502 on close')}
+      const id=Number(m[1])
+      issues.get(id).state=body.state
+      if(body.state==='closed')issues.get(id).closed_at='2026-12-19T10:01:00Z'
+      return issues.get(id)
+    }
+    throw Error('Unexpected write '+method+' '+path)
+  }
+  return {issues,comments,prHeads,writes,reader,writeApi,setFailNextClose:v=>{failNextClose=v}}
+}
+
+test('privateWriter default gh spawn writer pipes JSON via stdin cleanly without hanging',async t=>{
+  const bin=mkdtempSync(join(tmpdir(),'clawback-fake-gh-'))
+  t.after(()=>rmSync(bin,{recursive:true}))
+  const ghPath=join(bin,'gh')
+  writeFileSync(ghPath,`#!/usr/bin/env node
+const chunks=[]
+process.stdin.on('data',c=>chunks.push(c))
+process.stdin.on('end',()=>{
+  const body=JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  process.stdout.write(JSON.stringify({id:999,html_url:'https://github.com/sandbox/clawback-test/issues/1#issuecomment-999',echoed:body,args:process.argv.slice(2)}))
+})
+`)
+  chmodSync(ghPath,0o755)
+  const oldPath=process.env.PATH
+  process.env.PATH=bin+':'+oldPath
+  t.after(()=>{process.env.PATH=oldPath})
+  const w=await privateWriter(repo,{readApi:async()=>({full_name:repo,private:true,permissions:{push:true}})})
+  const res=await w('POST','repos/'+repo+'/issues/1/comments',{body:'Keeping the shared button style.'})
+  assert.equal(res.id,999)
+  assert.equal(res.echoed.body,'Keeping the shared button style.')
+  assert.ok(res.args.includes('--input')&&res.args.includes('-'))
+})
+
+test('privateWriter rejects public repos, missing push permission, and non-allowlisted endpoints',async()=>{
+  await assert.rejects(privateWriter(repo,{readApi:async()=>({full_name:repo,private:false,permissions:{push:true}})}),/private repository/)
+  await assert.rejects(privateWriter(repo,{readApi:async()=>({full_name:repo,private:true,permissions:{push:false}})}),/push permission/)
+  const w=await privateWriter(repo,{readApi:async()=>({full_name:repo,private:true,permissions:{push:true}}),writeApi:async()=>({})})
+  await assert.rejects(w('DELETE','repos/'+repo+'/issues/1',{}),/only permits/)
+  await assert.rejects(w('POST','repos/other/repo/issues/1/comments',{body:'hi'}),/only permits/)
+  await assert.rejects(w('PATCH','repos/'+repo+'/issues/1',{state:'merged'}),/open or closed/)
+})
+
+test('guarded execution: dry-run makes no writes, retry after partial close failure never double-posts, PR head move blocks, reopen rolls back',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-exec-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const writer=await privateWriter(repo,{readApi:feed.reader,writeApi:feed.writeApi})
+  const db=desk(dir,{reader:feed.reader,writer,privateRepo:repo})
+  t.after(()=>db.close())
+
+  await db.load({repo,limit:3,includePRs:true})
+  const inbox=db.list().inbox
+  const group=db.joinCase({
+    maintainer:true,
+    question:'Should New session follow the shared button style?',
+    answer:'Keep the shared design',
+    items:inbox.map(r=>({key:r.packet.key,version:r.version,scope:r.packet.id===3?'exception':'member',reason:r.packet.body}))
+  })
+  const rows=[
+    {key:repo+'#1',action:'Decline',reason:'Out of policy.',reply:'Thanks! Keeping the shared button style.',next:'Check closed.'},
+    {key:repo+'#2',action:'Decline',reason:'Out of policy.',reply:'Thanks for the PR! Keeping the shared style.',next:'Check closed.'},
+    {key:repo+'#3',action:'Untouched',reason:'Separate accessibility bug.',reply:'',next:''}
+  ]
+  const {id:decId}=db.saveCase({maintainer:true,id:group.id,version:group.version,choice:0,answer:'Keep the shared design',reason:'Consistency.',due:'2027-01-01',rows},true)
+
+  // Initial buckets: 2 ready to send, 0 waiting, 1 separate, 0 completed
+  let entry=db.list().groupHistory[0]
+  assert.equal(entry.buckets.actionNeeded.length,2)
+  assert.equal(entry.buckets.separate.length,1)
+  assert.equal(entry.pending.length,2)
+
+  // Dry run inspects live state with ZERO writes
+  const dry=await db.executeAction({id:decId,key:repo+'#1',dryRun:true})
+  assert.equal(dry.dryRun,true)
+  assert.equal(dry.blocked,false)
+  assert.equal(dry.planned.length,2)
+  assert.equal(feed.writes.length,0)
+
+  // Simulate partial failure: comment succeeds, close fails with 502
+  feed.setFailNextClose(true)
+  const partial=await db.executeAction({id:decId,key:repo+'#1'})
+  assert.equal(partial.receipt.status,'failed')
+  assert.equal(partial.receipt.steps.comment.status,'done')
+  assert.equal(partial.receipt.steps.close.status,'failed')
+  assert.equal(feed.comments.get(1).length,1)
+  assert.ok(feed.comments.get(1)[0].body.includes(marker(decId,repo+'#1')))
+
+  // Retry succeeds WITHOUT posting a duplicate comment!
+  const retried=await db.executeAction({id:decId,key:repo+'#1'})
+  assert.equal(retried.receipt.status,'closed')
+  assert.equal(feed.comments.get(1).length,1,'comment must not be posted twice')
+  assert.equal(feed.issues.get(1).state,'closed')
+
+  // Moved PR head blocks execution safely without writes
+  feed.prHeads.set(2,headB)
+  const blocked=await db.executeAction({id:decId,key:repo+'#2'})
+  assert.equal(blocked.receipt.status,'blocked')
+  assert.match(blocked.receipt.note,/PR head changed/)
+  assert.equal(feed.comments.get(2).length,0)
+
+  // Restore PR head and run remaining action via batch runDecision
+  feed.prHeads.set(2,headA)
+  const batch=await db.runDecision({id:decId})
+  assert.equal(batch.results.length,1)
+  assert.equal(batch.results[0].receipt.status,'closed')
+
+  // All approved actions completed -> decision leaves Follow-up queue!
+  entry=db.list().groupHistory[0]
+  assert.equal(entry.buckets.actionNeeded.length,0)
+  assert.equal(entry.buckets.completed.length,2)
+  assert.equal(entry.buckets.separate.length,1)
+  assert.equal(entry.pending.length,0)
+
+  // Rollback reopen brings thread #1 back to open / waiting
+  const reopened=await db.reopenAction({id:decId,key:repo+'#1'})
+  assert.equal(reopened.receipt.status,'sent')
+  assert.equal(feed.issues.get(1).state,'open')
+  assert.equal(db.list().groupHistory[0].buckets.waiting.length,1)
+  assert.equal(db.list().groupHistory[0].pending.length,1)
+})
+
+test('manual receipts work offline in read-only and practice modes without GitHub writes',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-manual-receipt-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const db=desk(dir,{practice:true})
+  t.after(()=>db.close())
+  const entry=db.list().groupHistory[0]
+  assert.equal(entry.buckets.actionNeeded.length,2)
+  const key=entry.buckets.actionNeeded[0].key
+  db.markAction({id:entry.id,key,state:'sent'})
+  let updated=db.list().groupHistory.find(e=>e.id===entry.id)
+  assert.equal(updated.receipts[key].status,'sent')
+  assert.equal(updated.buckets.waiting.some(x=>x.key===key),true)
+  db.markAction({id:entry.id,key,state:'resolved'})
+  updated=db.list().groupHistory.find(e=>e.id===entry.id)
+  assert.equal(updated.buckets.completed.some(x=>x.key===key),true)
+  assert.equal(updated.pending.some(p=>p.key===key),false)
+})
+
+test('assisted intake clustering groups related threads and rejects protected threads in members',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-suggest-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{reader:feed.reader,privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:3,includePRs:true})
+
+  // Rejects putting protected issue #3 into members
+  await assert.rejects(db.suggestGroups({run:async()=>JSON.stringify({
+    clusters:[{question:'Button?',answer:'Keep shared',summary:'All three.',members:[{id:1,reason:'Blue'},{id:3,reason:'Focus'}],exceptions:[]}],ungrouped:[]
+  })}),/protected thread #3/)
+
+  // Valid cluster keeps #1 and #2 as members, #3 as exception, without mutating register
+  const suggested=await db.suggestGroups({run:async()=>JSON.stringify({
+    clusters:[{
+      question:'Should New session follow the shared button style?',
+      answer:'Keep the shared design',
+      summary:'Color issue and override PR share one styling decision.',
+      members:[{id:1,reason:'Requests blue button.'},{id:2,reason:'Overrides button color.'}],
+      exceptions:[{id:3,reason:'Keyboard focus is separate.'}]
+    }],
+    ungrouped:[]
+  })})
+  assert.equal(suggested.clusters.length,1)
+  assert.equal(suggested.clusters[0].members.length,2)
+  assert.equal(suggested.clusters[0].exceptions[0].id,3)
+  assert.equal(db.list().groups.length,0,'suggesting must not mutate groups')
+})
+
+test('cross-session decision recall matches symptoms, flags exceptions, surfaces on inbox issues, and works via clawback_recall tool',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-recall-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const db=desk(join(dir,'clawback'),{reader:feed.reader,privateRepo:repo})
+  await db.load({repo,limit:3,includePRs:true})
+  const inbox=db.list().inbox
+  const group=db.joinCase({
+    maintainer:true,
+    question:'Should New session follow the shared button style?',
+    answer:'Keep the shared design',
+    items:inbox.map(r=>({key:r.packet.key,version:r.version,scope:r.packet.id===3?'exception':'member',reason:r.packet.id===3?'Keyboard navigation is outside styling scope.':r.packet.body}))
+  })
+  const rows=[
+    {key:repo+'#1',action:'Decline',reason:'Out of policy.',reply:'Keeping shared style.',next:'Check.'},
+    {key:repo+'#2',action:'Decline',reason:'Out of policy.',reply:'Keeping shared style.',next:'Check.'},
+    {key:repo+'#3',action:'Untouched',reason:'Separate accessibility bug.',reply:'',next:''}
+  ]
+  db.saveCase({maintainer:true,id:group.id,version:group.version,choice:0,answer:'Keep the shared design',reason:'Consistent UI.',due:'2027-01-01',rows},true)
+
+  // Symptom query "lose my place when pressing Tab" matches the explicit exception!
+  const tabHits=db.recall('I lose my place when pressing Tab')
+  assert.equal(tabHits.length,1)
+  assert.equal(tabHits[0].matchType,'exception')
+  assert.equal(tabHits[0].decision.id,'D-1')
+  assert.match(tabHits[0].guidance,/outside D-1/)
+
+  // Styling query matches the ruling directly
+  const colorHits=db.recall('pink button color override')
+  assert.equal(colorHits.length,1)
+  assert.equal(colorHits[0].matchType,'decision')
+
+  // Remaining open inbox issue #3 automatically surfaces the recalled exception!
+  const remaining=db.list().inbox
+  assert.equal(remaining.length,1)
+  assert.equal(remaining[0].packet.id,3)
+  assert.equal(remaining[0].recalled[0].matchType,'exception')
+  db.close()
+
+  // Fresh agent session recalls D-1 via clawback_recall tool with zero prior context
+  const tools={}
+  plugin.register({runtime:{state:{resolveStateDir:()=>dir}},registerTool:tool=>tools[tool.name]=tool,registerGatewayMethod:()=>{}})
+  const res=await tools.clawback_recall.execute('call-1',{query:'cannot see focus outline with keyboard'})
+  const parsed=JSON.parse(res.content[0].text)
+  assert.equal(parsed.results[0].decision.id,'D-1')
+  assert.equal(parsed.results[0].matchType,'exception')
+})
+
+test('single-thread closure executes idempotently on GitHub sandbox without bogus Solved differently warnings, and supports reopen',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-thread-exec-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const writer=await privateWriter(repo,{readApi:feed.reader,writeApi:feed.writeApi})
+  const db=desk(dir,{reader:feed.reader,writer,privateRepo:repo})
+  t.after(()=>db.close())
+
+  await db.load({repo,limit:3,includePRs:true})
+  const prRow=db.list().inbox.find(r=>r.packet.id===2)
+  const saved=await db.record({
+    maintainer:true,
+    key:prRow.packet.key,
+    version:prRow.version,
+    action:'Propose closure',
+    category:'Solved differently',
+    reply:'Thanks for the PR. We solved this with a unified retry mechanism.'
+  })
+  // Solved differently with no link must NOT produce bogus Unverified warnings!
+  assert.deepEqual(saved.decision.warnings,[])
+
+  const executed=await db.executeThread({key:saved.packet.key,version:saved.version,close:true})
+  assert.equal(executed.execution.status,'closed')
+  assert.equal(executed.receipt.mode,'github')
+  assert.equal(feed.comments.get(2).length,1)
+  assert.equal(feed.issues.get(2).state,'closed')
+  assert.equal(db.list().followUp.length,0)
+
+  // Reopen rolls back cleanly on sandbox
+  const reopened=await db.reopenThread({key:executed.packet.key,version:executed.version})
+  assert.equal(reopened.execution.status,'sent')
+  assert.equal(reopened.receipt,undefined)
+  assert.equal(feed.issues.get(2).state,'open')
+  assert.equal(db.list().followUp.length,1)
+
+  // Author replies on GitHub (and a bot also comments) -> syncFollowUp detects ONLY the human reply!
+  feed.comments.get(2).push({id:201,body:'Bot coverage report',user:{login:'codecov',type:'Bot'},html_url:'https://github.com/'+repo+'/issues/2#issuecomment-201',created_at:'2026-12-19T12:00:00Z'})
+  feed.comments.get(2).push({id:202,body:'Thanks! I updated the retry delay to 10m.',user:{login:'alice',type:'User'},html_url:'https://github.com/'+repo+'/issues/2#issuecomment-202',created_at:'2026-12-19T12:05:00Z'})
+  feed.issues.get(2).comments=3
+  const synced=await db.syncFollowUp({reader:feed.reader})
+  assert.equal(synced.replied,1)
+  const fu=db.list().followUp.find(r=>r.packet.id===2)
+  assert.equal(fu.execution.latestReply.author,'alice')
+  assert.match(fu.execution.latestReply.body,/updated the retry delay/)
+
+  // Posting a follow-up reply clears latestReply and optionally closes on GitHub
+  const replied=await db.replyThread({key:fu.packet.key,version:fu.version,body:'Thanks Alice! Looks great — closing now.',close:true})
+  assert.equal(replied.execution.status,'closed')
+  assert.equal(replied.execution.latestReply,null)
+  assert.equal(feed.issues.get(2).state,'closed')
+})
+
+test('draftThread enforces thank-you reply rules and preselects closure category with no follow-up questions',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-draft-thread-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{reader:feed.reader,privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:3,includePRs:true})
+  const row=db.list().inbox.find(r=>r.packet.id===1)
+
+  // Rejects closure reply with ? or missing thank-you
+  await assert.rejects(db.draftThread({key:row.packet.key,version:row.version,action:'Propose closure'},{
+    run:async()=>JSON.stringify({category:'Not planned',reason:'Outside scope.',reply:'We are closing this. Any questions?'})
+  }),/follow-up question/)
+  await assert.rejects(db.draftThread({key:row.packet.key,version:row.version,action:'Propose closure'},{
+    run:async()=>JSON.stringify({category:'Not planned',reason:'Outside scope.',reply:'Closing this as not planned because we keep one button style.'})
+  }),/Always thank/)
+
+  // Accepts clean thank-you closure reply with auto-selected category
+  const drafted=await db.draftThread({key:row.packet.key,version:row.version,action:'Propose closure'},{
+    run:async()=>JSON.stringify({category:'Not planned',reason:'Keep shared button style.',reply:'Thanks for suggesting a blue button. We are closing this as not planned so primary controls keep one consistent style.'})
+  })
+  assert.equal(drafted.category,'Not planned')
+  assert.match(drafted.reply,/Thanks/)
+  assert.doesNotMatch(drafted.reply,/\?/)
+})
+
+test('connectRepo validates address, activates Training/dry-run mode on read-only repos, and supports writable repos & store/actor injection',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-connect-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const actor={id:'maintainer-42',role:'maintainer',mode:'teamserver'}
+  const db=desk(dir,{actor})
+  t.after(()=>db.close())
+
+  // Rejects invalid repo address & unreachable repos
+  await assert.rejects(db.connectRepo({repo:'not-a-repo'}),/Invalid repository address/)
+  await assert.rejects(db.connectRepo({repo:'org/missing'},{
+    readApi:async()=>{throw Error('404')}
+  }),/Could not access org\/missing/)
+
+  // Connects read-only repo (e.g. openclaw/openclaw) cleanly in enforced Training / dry-run mode (zero writes)
+  const ro=await db.connectRepo({repo:'https://github.com/org/readonly'},{
+    readApi:async()=>({full_name:'org/readonly',private:false,default_branch:'main',permissions:{push:false,pull:true}})
+  })
+  assert.equal(ro.connected.repo,'org/readonly')
+  assert.equal(ro.connected.access,'read-only')
+  assert.equal(ro.sandboxWrite,false)
+  assert.equal(ro.trainingMode,true)
+  assert.equal(db.list().trainingMode,true)
+  assert.equal(db.list().actor.id,'maintainer-42')
+  // Cannot disable dryRun on a read-only repo
+  assert.throws(()=>db.updateSettings({dryRun:false}),/Training \/ dry-run mode is required/)
+
+  // Accepts full GitHub URL with write access and activates writer, while allowing optional dry-run toggle
+  const ok=await db.connectRepo({repo:'https://github.com/org/writable/'},{
+    readApi:async()=>({full_name:'org/writable',private:false,default_branch:'main',permissions:{push:true}}),
+    writeApi:async()=>({})
+  })
+  assert.equal(ok.connected.repo,'org/writable')
+  assert.equal(ok.connected.access,'write')
+  assert.equal(ok.sandboxWrite,true)
+  assert.equal(ok.trainingMode,false)
+  assert.equal(db.list().sandboxWrite,true)
+  assert.equal(db.getSettings().connectedRepo.repo,'org/writable')
+  assert.equal(db.getSettings().replySyncIntervalHours,12)
+
+  // Toggling dryRun on a writable repo disables live writes cleanly
+  db.updateSettings({dryRun:true})
+  assert.equal(db.list().trainingMode,true)
+  assert.equal(db.list().sandboxWrite,false)
+  db.updateSettings({dryRun:false})
+  assert.equal(db.list().trainingMode,false)
+  assert.equal(db.list().sandboxWrite,true)
+
+  // Configurable periodic reply-sync schedule validates and persists
+  assert.throws(()=>db.updateSettings({replySyncIntervalHours:7}),/valid reply check interval/)
+  const updated=db.updateSettings({replySyncIntervalHours:6})
+  assert.equal(updated.replySyncIntervalHours,6)
+  assert.equal(db.list().settings.replySyncIntervalHours,6)
+})
+
+test('Training / dry-run mode simulates execution & reopen with live GitHub preflight checks and zero writes',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-dryrun-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  let writeCalls=0
+  const spyWriter=async()=>{writeCalls++;return {}}
+  const db=desk(dir,{adapters:{reader:feed.reader,writer:spyWriter},privateRepo:repo,actor:{id:'alice',role:'maintainer'}})
+  t.after(()=>db.close())
+  db.updateSettings({dryRun:true})
+  assert.equal(db.list().trainingMode,true)
+  assert.equal(db.list().sandboxWrite,false)
+
+  await db.load({repo,limit:5,includePRs:true})
+  const row=db.list().inbox.find(r=>r.packet.id===1)
+  const decided=await db.record({
+    key:row.packet.key,version:row.version,action:'Propose closure',category:'Not planned',
+    reason:'Keep shared primary button.',reply:'Thanks for suggesting a blue button. We are keeping the shared button style.',
+    maintainer:true
+  })
+  const sim=await db.executeThread({key:decided.packet.key,version:decided.version,close:true})
+  assert.equal(writeCalls,0,'Training mode must NEVER invoke GitHub writer!')
+  assert.equal(sim.execution.mode,'dry_run')
+  assert.equal(sim.execution.status,'closed')
+  assert.equal(sim.receipt.mode,'dry_run')
+
+  // Local reopen in training mode also makes zero GitHub writes
+  const reopened=await db.reopenThread({key:sim.packet.key,version:sim.version})
+  assert.equal(writeCalls,0)
+  assert.equal(reopened.receipt,undefined)
+  assert.equal(reopened.execution.mode,'dry_run')
+})
+
+test('tweakcn custom theme importer normalizes URLs, rejects unsafe CSS tokens, and builds valid OpenClaw CSS',async t=>{
+  const norm=normalizeTweakcnUrl('https://tweakcn.com/editor/theme?theme=amethyst-haze')
+  assert.equal(norm.fetchUrl,'https://tweakcn.com/r/themes/amethyst-haze')
+  assert.throws(()=>normalizeTweakcnUrl('https://evil.example/themes/foo'),/Only tweakcn\.com/)
+
+  const samplePayload={
+    title:'Amethyst Haze',
+    cssVars:{
+      light:{background:'#fbfaff',foreground:'#1a1625',card:'#ffffff',primary:'#7c3aed','primary-foreground':'#ffffff',border:'#e4dff5',input:'#ffffff',ring:'#7c3aed',muted:'#f3effc','muted-foreground':'#6d6584'},
+      dark:{background:'#12101a',foreground:'#f4f1ff',card:'#1a1726',primary:'#a78bfa','primary-foreground':'#12101a',border:'#2c2740',input:'#161321',ring:'#a78bfa',muted:'#231f33','muted-foreground':'#a39bb8'}
+    }
+  }
+  const imported=await importTweakcnTheme('https://tweakcn.com/themes/amethyst-haze',async()=>new Response(JSON.stringify(samplePayload),{status:200}))
+  const css=buildCustomThemeCss(imported)
+  assert.match(css,/:root\[data-theme="custom"\]/)
+  assert.match(css,/--primary: #a78bfa;/)
+  assert.match(css,/:root\[data-theme="custom-light"\]/)
+
+  // Rejects CSS injection inside token values
+  const malicious=structuredClone(samplePayload)
+  malicious.cssVars.dark.primary='red; background:url(https://evil.test/x)'
+  await assert.rejects(importTweakcnTheme('https://tweakcn.com/themes/amethyst-haze',async()=>new Response(JSON.stringify(malicious),{status:200})),/Unsupported/)
+
+  // Persists in desk settings & serves via customThemeCss()
+  const dir=mkdtempSync(join(tmpdir(),'clawback-theme-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const db=desk(dir)
+  t.after(()=>db.close())
+  const saved=await db.importTheme({url:'https://tweakcn.com/themes/amethyst-haze'},async()=>new Response(JSON.stringify(samplePayload),{status:200}))
+  assert.equal(saved.customTheme.label,'Amethyst Haze')
+  assert.equal(db.getSettings().theme,'custom')
+  assert.match(db.customThemeCss(),/--primary: #a78bfa;/)
+})
+
+test('hydratePrStats backfills missing PR diff stats & labels on cached packets without bumping version',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-hydrate-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{reader:feed.reader,privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:5,includePRs:true})
+  // Simulate pre-v6 cached PR row missing changedFiles/additions/deletions/labels
+  const rawDb=new (await import('node:sqlite')).DatabaseSync(join(dir,'queue.sqlite'))
+  const rec=JSON.parse(rawDb.prepare('SELECT data FROM cases WHERE key=?').get(repo.toLowerCase()+'#2').data)
+  delete rec.packet.changedFiles; delete rec.packet.additions; delete rec.packet.deletions; rec.packet.labels=[]
+  rawDb.prepare('UPDATE cases SET data=? WHERE key=?').run(JSON.stringify(rec),repo.toLowerCase()+'#2')
+  rawDb.close()
+  const beforeVer=db.list().inbox.find(r=>r.packet.id===2).version
+  assert.equal(db.list().inbox.find(r=>r.packet.id===2).packet.changedFiles,undefined)
+
+  const res=await db.hydratePrStats(async path=>{
+    if(path==='repos/'+repo+'/pulls/2'){
+      return {changed_files:3,additions:42,deletions:7,base:{ref:'main'},labels:[{name:'size: S'},{name:'ui'}]}
+    }
+    throw Error('unexpected '+path)
+  })
+  assert.equal(res.hydrated,1)
+  const after=db.list().inbox.find(r=>r.packet.id===2)
+  assert.equal(after.version,beforeVer)
+  assert.equal(after.packet.changedFiles,3)
+  assert.equal(after.packet.additions,42)
+  assert.equal(after.packet.deletions,7)
+  assert.deepEqual(after.packet.labels,['size: S','ui'])
+})
+
+test('adviseSingleThread persists upfront OpenClaw advice without bumping version and openReviewChat reuses durable Control UI session key',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-advice-chat-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{reader:feed.reader,privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:5,includePRs:true})
+  const row=db.list().inbox.find(r=>r.packet.id===1)
+  const beforeVer=row.version
+
+  const advice=await db.adviseSingleThread({key:row.packet.key,version:row.version},{
+    run:async()=>JSON.stringify({
+      action:'Split scope',
+      category:null,
+      summary:'Broad button request mixes color override and contrast concerns.',
+      reason:'Split contrast verification into a narrow follow-up issue while declining the standalone color override.',
+      unknowns:['No light/dark contrast ratio measurement supplied.'],
+      nextCheck:'Check contrast ratios in both themes.',
+      splitHint:{title:'Audit New session button contrast in light and dark themes',remainingScope:'Measure WCAG contrast of the primary button across built-in themes.'}
+    })
+  })
+  assert.equal(advice.action,'Split scope')
+  assert.equal(advice.splitHint.title,'Audit New session button contrast in light and dark themes')
+  const updated=db.list().inbox.find(r=>r.packet.id===1)
+  assert.equal(updated.version,beforeVer,'Persisting advice must not invalidate row version')
+  assert.equal(updated.advice.action,'Split scope')
+
+  // Persistent review chat seeds once and returns cached Control UI URL on repeat click
+  let seedCalls=0
+  const seedFn=async({sessionKey,brief})=>{
+    seedCalls++
+    assert.match(sessionKey,/^agent:[a-z0-9_-]+:clawback-[a-f0-9]{12}$/)
+    assert.match(brief,/Audit New session button contrast/)
+    return {sessionKey,sessionId:'sess-123',seededAt:'2026-12-20T14:00:00Z'}
+  }
+  const first=await db.openReviewChat({kind:'thread',key:row.packet.key},{seedFn,chatBase:'https://control.example/chat'})
+  assert.equal(seedCalls,1)
+  assert.equal(first.existing,false)
+  assert.equal(first.url,'https://control.example/chat?session='+encodeURIComponent(first.sessionKey))
+  const second=await db.openReviewChat({kind:'thread',key:row.packet.key},{seedFn,chatBase:'https://control.example/chat'})
+  assert.equal(seedCalls,1,'Second click must reuse persisted session without reseeding')
+  assert.equal(second.existing,true)
+  assert.equal(second.url,first.url)
+})
+
+test('splitScopeThread simulates with zero writes in Training mode and creates+verifies+links+closes idempotently in live mode',async t=>{
+  // 1) Training / dry-run mode: zero GitHub writes
+  const dir1=mkdtempSync(join(tmpdir(),'clawback-split-dry-'))
+  t.after(()=>rmSync(dir1,{recursive:true}))
+  const feed1=makeFeed()
+  let dryWrites=0
+  const db1=desk(dir1,{adapters:{reader:feed1.reader,writer:async()=>{dryWrites++;return {}}},privateRepo:repo})
+  t.after(()=>db1.close())
+  db1.updateSettings({dryRun:true})
+  await db1.load({repo,limit:5,includePRs:true})
+  const row1=db1.list().inbox.find(r=>r.packet.id===1)
+  const sim=await db1.splitScopeThread({
+    key:row1.packet.key,version:row1.version,
+    title:'Check New session button contrast',
+    body:'Track WCAG contrast check independently.',
+    parentReply:'Thanks for raising this. We are splitting contrast verification into a focused issue.',
+    closeParent:true
+  })
+  assert.equal(dryWrites,0)
+  assert.equal(sim.decision.action,'Split scope')
+  assert.equal(sim.execution.mode,'dry_run')
+  assert.equal(sim.receipt.mode,'dry_run')
+
+  // 2) Live mode: creates narrow issue, verifies read-back, posts reciprocal link, and closes parent only after link succeeds
+  const dir2=mkdtempSync(join(tmpdir(),'clawback-split-live-'))
+  t.after(()=>rmSync(dir2,{recursive:true}))
+  const feed2=makeFeed()
+  const createdIssues=new Map()
+  const liveCalls=[]
+  let failCommentOnce=true
+  const liveReader=async path=>{
+    const m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)
+    if(m&&createdIssues.has(Number(m[1])))return createdIssues.get(Number(m[1]))
+    return feed2.reader(path)
+  }
+  const liveWriter=async(method,path,body)=>{
+    liveCalls.push({method,path,body})
+    if(method==='POST'&&path.endsWith('/issues')){
+      const num=50
+      const rec={number:num,state:'open',title:body.title,body:body.body,html_url:'https://github.com/'+repo+'/issues/'+num}
+      createdIssues.set(num,rec)
+      return rec
+    }
+    if(method==='POST'&&path.endsWith('/comments')){
+      if(failCommentOnce){failCommentOnce=false;throw Error('Temporary GitHub 502')}
+      return {id:701,html_url:'https://github.com/'+repo+'/issues/1#issuecomment-701',created_at:'2026-12-20T14:05:00Z'}
+    }
+    if(method==='PATCH'&&path.endsWith('/issues/1')){
+      return {state:'closed',closed_at:'2026-12-20T14:05:01Z'}
+    }
+    throw Error('unexpected '+method+' '+path)
+  }
+  const db2=desk(dir2,{adapters:{reader:liveReader,writer:liveWriter},privateRepo:repo})
+  t.after(()=>db2.close())
+  await db2.load({repo,limit:5,includePRs:true})
+  const row2=db2.list().inbox.find(r=>r.packet.id===1)
+
+  // First attempt: narrow issue #50 created & verified, comment fails -> parent MUST remain open!
+  const partial=await db2.splitScopeThread({
+    key:row2.packet.key,version:row2.version,
+    title:'Check New session button contrast',
+    body:'Track contrast check independently.',
+    parentReply:'Thanks for raising this. Moving remaining contrast work to a focused issue.',
+    closeParent:true
+  })
+  assert.equal(partial.execution.status,'failed')
+  assert.equal(partial.receipt,undefined,'Parent must stay open when backlink comment fails')
+  assert.equal(partial.execution.steps.create.number,50)
+
+  // Retry: MUST NOT create a second issue; posts parent comment and closes parent as superseded!
+  const done=await db2.splitScopeThread({
+    key:partial.packet.key,version:partial.version,
+    title:'Check New session button contrast',
+    body:'Track contrast check independently.',
+    parentReply:'Thanks for raising this. Moving remaining contrast work to a focused issue.',
+    closeParent:true
+  })
+  assert.equal(liveCalls.filter(c=>c.method==='POST'&&c.path.endsWith('/issues')).length,1,'Retry must not double-create narrow issue')
+  assert.equal(done.execution.status,'closed')
+  assert.equal(done.decision.split.createdNumber,50)
+  assert.equal(done.receipt.mode,'github')
+})
+
+test('suggestGroups tolerates fenced JSON, string/# IDs, null exceptions, and bare ungrouped IDs',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-fenced-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{reader:feed.reader,privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:5,includePRs:true})
+  const res=await db.suggestGroups({
+    run:async()=>'```json\n'+JSON.stringify({
+      clusters:[{
+        question:'Should New session use blue?',
+        answer:'Keep shared button style',
+        summary:'Issue #1 and PR #2 address the New session color',
+        members:[{id:'#1',reason:'Requests blue'},{id:'2',reason:'Implements blue'}],
+        exceptions:null
+      }],
+      ungrouped:[3]
+    })+'\n```'
+  })
+  assert.equal(res.clusters.length,1)
+  assert.deepEqual(res.clusters[0].members.map(m=>m.id),[1,2])
+  assert.deepEqual(res.ungrouped.map(u=>u.id),[3])
+})
+
+test('privateReader allows timeline cross-refs and constrained same-repo search while blocking cross-repo queries',async()=>{
+  const repo='sample/private-app', root='repos/'+repo
+  const api=async p=>{
+    if(p===root)return {full_name:repo,private:true,default_branch:'main'}
+    if(p.startsWith('search/issues?'))return {total_count:1,items:[{number:42,state:'open',title:'Matching',repository_url:'https://api.github.com/'+root}]}
+    if(p.includes('/timeline'))return [{event:'cross-referenced',source:{issue:{number:43,state:'open',repository:{full_name:repo}}}}]
+    return {}
+  }
+  const reader=await privateReader(repo,api)
+  const tl=await reader(root+'/issues/10/timeline?per_page=100&page=1')
+  assert.equal(tl.length,1)
+  const sr=await reader('search/issues?'+new URLSearchParams({q:'repo:'+repo+' is:open in:title telegram topic',per_page:'30',page:'1'}))
+  assert.equal(sr.items[0].number,42)
+  for(const bad of [
+    'search/issues?'+new URLSearchParams({q:'repo:'+repo+' is:open repo:other/repo',per_page:'10',page:'1'}),
+    'search/issues?'+new URLSearchParams({q:'repo:'+repo+' is:open org:other',per_page:'10',page:'1'}),
+    'search/issues?'+new URLSearchParams({q:'repo:'+repo+' is:open is:closed',per_page:'10',page:'1'}),
+    root+'/issues/10/timeline?per_page=500'
+  ]){
+    await assert.rejects(reader(bad),/only reads/)
+  }
+})
+
+test('expandSeed discovers timeline cross-refs (depth 2) + title search, drops noise, and creates/extends a complete case',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-expand-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const rName='org/bigrepo'
+  const mk=(n,title,body,pr=false,labels=[])=>({
+    number:n,state:'open',locked:false,title,body,
+    labels:labels.map(name=>({name})),
+    user:{login:'user'+n,type:'User'},
+    created_at:'2026-11-01T00:00:00Z',updated_at:'2026-12-01T00:00:00Z',comments:0,
+    ...(pr?{pull_request:{}}:{}),
+    repository:{full_name:rName},
+    repository_url:'https://api.github.com/repos/'+rName
+  })
+  const items={
+    10:mk(10,'Support Telegram forum topic management','Add create/edit/delete for Telegram forum topics.'),
+    11:mk(11,'feat(telegram): topic-delete action','Closes #10 for topic deletion.',true,['telegram']),
+    12:mk(12,'feat(telegram): close and reopen topics','Follow-up to #11 for close/reopen.',true,['telegram']),
+    13:mk(13,'[Feature]: Quiet closeout for private Telegram topic','Manage topic lifecycle quietly.'),
+    14:mk(14,'fix: unrelated DNS timeout mentioning telegram in logs','Totally unrelated network log.',false)
+  }
+  const reader=async path=>{
+    if(path==='repos/'+rName)return {full_name:rName,private:false,default_branch:'main',permissions:{push:false}}
+    let m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/timeline/)
+    if(m){
+      const id=Number(m[1])
+      if(id===10)return [{event:'cross-referenced',source:{issue:items[11]}}]
+      if(id===11)return [{event:'cross-referenced',source:{issue:items[12]}}]
+      return []
+    }
+    m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)
+    if(m&&items[Number(m[1])])return items[Number(m[1])]
+    m=path.match(/^repos\/[^/]+\/[^/]+\/pulls\/(\d+)$/)
+    if(m&&items[Number(m[1])]?.pull_request){
+      const id=Number(m[1])
+      return {number:id,state:'open',changed_files:3,additions:45,deletions:8,head:{sha:'a'.repeat(40)},base:{ref:'main',sha:'b'.repeat(40),repo:{full_name:rName}}}
+    }
+    if(path.startsWith('search/issues?'))return {total_count:2,items:[items[13],items[14]]}
+    return []
+  }
+  const db=desk(dir,{adapters:{reader,writer:null}})
+  t.after(()=>db.close())
+  await db.load({repo:rName,number:10})
+
+  const expanded=await db.expandSeed({key:rName+'#10'},{
+    run:async()=>JSON.stringify({
+      question:'How should Telegram forum topic lifecycle actions be supported?',
+      answer:'Provide unified create, edit, close/reopen, and guarded delete actions',
+      summary:'Seed #10 plus linked PRs #11, #12 and sibling issue #13 form one Telegram topic management case.',
+      rows:[
+        {id:11,scope:'member',reason:'PR implementing topic-delete for #10'},
+        {id:12,scope:'member',reason:'Transitive PR adding close/reopen lifecycle'},
+        {id:13,scope:'member',reason:'Sibling issue on topic closeout'},
+        {id:14,scope:'unrelated',reason:'Unrelated DNS log mention'}
+      ]
+    })
+  })
+  assert.equal(expanded.added,3,'Should drop unrelated #14 before hydrating/saving')
+  assert.equal(expanded.dropped,1)
+  assert.equal(expanded.totalThreads,4)
+  assert.ok(expanded.groupId)
+  const st=db.list()
+  assert.equal(st.groups.length,1)
+  assert.deepEqual(st.groups[0].items.map(i=>i.id),[10,11,12,13])
+  assert.equal(st.inbox.length,0,'Unrelated #14 must never pollute the inbox')
+  const pr11=st.groups[0].items.find(i=>i.id===11)
+  assert.equal(pr11.changedFiles,3,'Hydrated PR stats preserved in expanded group')
+})
+
+test('splitScopeCase supports multi-thread dry-run and live idempotent create+verify+link+close retry',async t=>{
+  // 1) Training / dry-run on multi-thread case: zero writes
+  const dir1=mkdtempSync(join(tmpdir(),'clawback-gsplit-dry-'))
+  t.after(()=>rmSync(dir1,{recursive:true}))
+  const feed1=makeFeed()
+  let dryWrites=0
+  const db1=desk(dir1,{adapters:{reader:feed1.reader,writer:async()=>{dryWrites++;return {}}},privateRepo:repo})
+  t.after(()=>db1.close())
+  db1.updateSettings({dryRun:true})
+  await db1.load({repo,limit:5,includePRs:true})
+  const g1=db1.joinCase({
+    maintainer:true,question:'Shared button style?',answer:'Keep shared style',
+    items:db1.list().inbox.slice(0,3).map(r=>({key:r.packet.key,version:r.version,scope:r.packet.id===3?'exception':'member',reason:'Grouped'}))
+  })
+  const dryRes=await db1.splitScopeCase({
+    kind:'group',id:g1.id,sourceKeys:[g1.items[0].key,g1.items[2].key],
+    title:'Check keyboard focus independently',body:'Track focus bug separately from button color.',
+    parentReply:'Thanks everyone — tracking focus in its own issue.',linkSources:true,closeSources:false
+  })
+  assert.equal(dryWrites,0)
+  assert.equal(dryRes.split.mode,'dry_run')
+  assert.equal(db1.list().groupSplits['family:'+g1.family].length,1)
+
+  // 2) Live mode: create #88, verify read-back, partial comment failure on #2, retry finishes without double-creating #88
+  const dir2=mkdtempSync(join(tmpdir(),'clawback-gsplit-live-'))
+  t.after(()=>rmSync(dir2,{recursive:true}))
+  const feed2=makeFeed()
+  const created=new Map(), calls=[]
+  let failSecondComment=true
+  const liveReader=async p=>{
+    const m=p.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)
+    if(m&&created.has(Number(m[1])))return created.get(Number(m[1]))
+    return feed2.reader(p)
+  }
+  const liveWriter=async(method,p,body)=>{
+    calls.push({method,p,body})
+    if(method==='POST'&&p.endsWith('/issues')){
+      const rec={number:88,state:'open',title:body.title,body:body.body,html_url:'https://github.com/'+repo+'/issues/88'}
+      created.set(88,rec)
+      return rec
+    }
+    if(method==='POST'&&p.endsWith('/issues/2/comments')&&failSecondComment){
+      failSecondComment=false
+      throw Error('Transient 503 on #2')
+    }
+    if(method==='POST'&&p.endsWith('/comments')){
+      return {id:800+calls.length,html_url:'https://github.com/'+repo+'/issues/1#issuecomment-800',created_at:'2026-12-20T18:00:00Z'}
+    }
+    if(method==='PATCH'&&/\/issues\/\d+$/.test(p)){
+      return {state:'closed',closed_at:'2026-12-20T18:00:01Z'}
+    }
+    throw Error('unexpected '+method+' '+p)
+  }
+  const db2=desk(dir2,{adapters:{reader:liveReader,writer:liveWriter},privateRepo:repo})
+  t.after(()=>db2.close())
+  await db2.load({repo,limit:5,includePRs:true})
+  const g2=db2.joinCase({
+    maintainer:true,question:'Shared button style?',answer:'Keep shared style',
+    items:db2.list().inbox.slice(0,3).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Grouped'}))
+  })
+  const first=await db2.splitScopeCase({
+    kind:'group',id:g2.id,sourceKeys:[g2.items[0].key,g2.items[1].key],
+    title:'Check WCAG contrast independently',body:'Verify light & dark mode contrast.',
+    parentReply:'Thanks — moving contrast verification to a narrow issue.',linkSources:true,closeSources:true
+  })
+  assert.equal(first.split.status,'failed')
+  assert.equal(first.split.createdNumber,88)
+  assert.equal(calls.filter(c=>c.method==='PATCH'&&c.p.endsWith('/issues/2')).length,0,'Must not close thread #2 when its backlink comment failed')
+
+  const retry=await db2.splitScopeCase({
+    kind:'group',id:g2.id,retryId:first.split.id,sourceKeys:[g2.items[0].key,g2.items[1].key],
+    title:'Check WCAG contrast independently',body:'Verify light & dark mode contrast.',
+    parentReply:'Thanks — moving contrast verification to a narrow issue.',linkSources:true,closeSources:true
+  })
+  assert.equal(calls.filter(c=>c.method==='POST'&&c.p.endsWith('/issues')).length,1,'Retry MUST NOT double-create narrow issue')
+  assert.equal(retry.split.status,'closed')
+  assert.equal(retry.split.createdNumber,88)
+})
+
+test('protections avoids false Security exclusions on bot triage labels and PR review prose while guarding real security reports',async()=>{
+  const {protections}=await import('./template/plugin/workflow.js')
+  assert.deepEqual(protections({
+    title:'feat(telegram): topic-delete message action',
+    body:'This needs SDK and security owner approval before merge.',
+    labels:['channel: telegram','clawsweeper:needs-security-review','merge-risk: 🚨 security-boundary']
+  }),[])
+  assert.deepEqual(protections({
+    title:'[Security]: SSRF bypass in webhook proxy',
+    body:'Exploit details for CVE-2026-1234.',
+    labels:['bug']
+  }),['Security'])
+  assert.deepEqual(protections({
+    title:'Protect permanent topic deletion',
+    body:'Require explicit confirmation.',
+    labels:['impact:security']
+  }),['Security'])
+  const {groupRestrictions}=await import('./template/plugin/workflow.js')
+  assert.deepEqual(groupRestrictions({title:'Masked Secrets',labels:['impact:security']},'How should OpenClaw mask secrets for agents?'),[])
+  assert.deepEqual(groupRestrictions({title:'Masked Secrets',labels:['impact:security']},'What color should the New session button be?'),['Security'])
+})
+
+test('adviseGroupCase audits open PR changed files, persists advice, feeds openReviewChat, and exposes Close-cluster preset',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-gadv-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  let fileFetchCalls=0
+  const reader=async path=>{
+    if(path.endsWith('/pulls/2/files?per_page=100')){
+      fileFetchCalls++
+      return [{filename:'src/ui/button.css',additions:14,deletions:3,patch:'+ color: blue;'}]
+    }
+    return feed.reader(path)
+  }
+  const db=desk(dir,{adapters:{reader,writer:null},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:5,includePRs:true})
+  const g=db.joinCase({
+    maintainer:true,question:'Should New session follow the shared button style?',answer:'Keep shared style',
+    items:db.list().inbox.slice(0,3).map(r=>({key:r.packet.key,version:r.version,scope:r.packet.id===3?'exception':'member',reason:'Grouped'}))
+  })
+  assert.ok(g.plans.some(p=>p.closeAll&&p.action==='Close'),'Shared case must expose Close all eligible preset')
+  assert.ok(g.items[0].actions.includes('Close'),'Eligible items must allow Close')
+
+  let seenPrFiles=null
+  const adv=await db.adviseGroupCase({id:g.id},{
+    run:async prompt=>{
+      const data=JSON.parse(prompt.split('Data: ')[1].split('\nValidation failed')[0])
+      seenPrFiles=data.openPrs?.[0]?.files
+      return JSON.stringify({
+        outcome:'Open superseding PR',
+        summary:'PR #2 only patches CSS color without addressing the shared button token contract.',
+        reason:'Open a clean superseding PR targeting the shared theme token and salvage PR #2 test cases.',
+        prStrategy:{
+          verdict:'supersede_pr',
+          candidatePr:null,
+          summary:'PR #2 hardcodes CSS overrides in src/ui/button.css; open a superseding PR updating shared tokens instead.',
+          salvagePrs:[2],
+          prs:[{id:2,status:'supersede',note:'Hardcodes blue in button.css instead of using theme tokens.'}]
+        },
+        unknowns:['Contrast ratio in light theme'],
+        nextCheck:'Open superseding PR and verify light/dark contrast.',
+        closeRationale:'Thanks everyone for the feedback. We are closing this cluster to keep one shared primary button style.'
+      })
+    }
+  })
+  assert.equal(fileFetchCalls,1,'Must inspect real PR changed files')
+  assert.deepEqual(seenPrFiles,['src/ui/button.css (+14/-3)'])
+  assert.equal(adv.outcome,'Open superseding PR')
+  assert.equal(adv.prStrategy.verdict,'supersede_pr')
+  assert.equal(db.list().groupAdvice[g.id].outcome,'Open superseding PR')
+
+  let seededBrief=''
+  await db.openReviewChat({kind:'group',id:g.id},{
+    chatBase:'https://example.test/chat',
+    seedFn:async({sessionKey,brief})=>{seededBrief=brief;return {sessionKey,sessionId:'s1',seededAt:'2026-12-21T09:00:00Z'}}
+  })
+  assert.match(seededBrief,/Clawback OpenClaw case assessment/)
+  assert.match(seededBrief,/supersede_pr/)
+})
+
+test('reduceEvidence handles 20-thread large clusters with long summaries and #id strings without failing',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-big-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const bigRepo='org/large'
+  const issues=new Map()
+  for(let n=1;n<=20;n++){
+    issues.set(n,{
+      number:n,state:'open',locked:false,title:'Secret masking case #'+n,
+      body:('Detailed architecture note for masked secret handling #'+n+' ').repeat(30),
+      labels:[],user:{login:'dev'+n,type:'User'},
+      created_at:'2026-11-01T00:00:00Z',updated_at:'2026-12-01T00:00:00Z',comments:0
+    })
+  }
+  const reader=async path=>{
+    const m=path.match(/issues\/(\d+)$/)
+    if(m)return issues.get(Number(m[1]))
+    return {items:[...issues.values()],total_count:20}
+  }
+  const db=desk(dir,{adapters:{reader,writer:null}})
+  t.after(()=>db.close())
+  for(let n=1;n<=20;n++)await db.load({repo:bigRepo,number:n})
+  const rows=db.list().inbox
+  const g=db.joinCase({
+    maintainer:true,question:'How should OpenClaw mask secrets?',answer:'Use runtime secret substitution',
+    items:rows.map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Part of secret masking'}))
+  })
+  let reduceCalls=0
+  const prep=await db.prepareCase({group:g.id,version:g.version},{
+    run:async prompt=>{
+      const data=JSON.parse(prompt.split('Data: ')[1].split('\nValidation failed')[0])
+      if(Array.isArray(data)){
+        reduceCalls++
+        // Intentionally >650 chars (previously failed with "Provide a short summary") + string "#id"
+        return JSON.stringify({summary:'A'.repeat(900),ids:['#'+data[0].id,String(data[1].id)]})
+      }
+      if(data.evidence)return JSON.stringify({
+        question:'How should OpenClaw mask secrets?',
+        need:'Prevent raw secret exposure to models across tools and logs.',
+        refs:['#1','2'],
+        recommended:{label:'Runtime secret substitution',reason:'Keeps secrets out of prompts.',cost:'Needs broker layer.'},
+        alternative:{label:'Close as out of scope',reason:'Avoids proxy complexity.',cost:'Leaves raw secrets exposed.'}
+      })
+      if(data.threads&&data.threads[0]?.passages){
+        return JSON.stringify({rows:data.threads.map(th=>({id:th.id,scope:'member',why:'Directly depends on secret policy.',passage:1}))})
+      }
+      if(data.problemToInvestigate){
+        return JSON.stringify({objection:'Broker adds latency.',revisit:'Measure turn latency with broker enabled.'})
+      }
+      if(data.audit)return JSON.stringify({corrections:[]})
+      return JSON.stringify({rows:data.threads.map(th=>({
+        id:th.id,action:data.chosenPolicy.includes('Close')?'Close':'Keep',
+        reason:'Fits chosen direction for #'+th.id+'.',
+        reply:'Thanks for contributing thread #'+th.id+'. We are applying the chosen secret handling direction.',
+        next:'Verify secret masking behavior.'
+      }))})
+    }
+  })
+  assert.ok(reduceCalls>=2,'Must exercise chunked reduceEvidence on 20-thread cluster')
+  assert.ok(prep.id)
+  const prepared=db.list().groups.find(x=>x.id===prep.id)
+  assert.ok(prepared.plans[1].rows.every(r=>r.action==='Close'),'AI can now recommend Close on eligible threads')
+})
+
+test('recallForThread eliminates cross-member false positives (PR #182216 & RISC-V Docker) while recalling true policy & exception hits',async()=>{
+  const {recallForThread,recallDecisions}=await import('./template/plugin/recall.js')
+  const state={
+    groupHistory:[{
+      id:1,at:'2026-12-21T08:52:07.299Z',
+      group:{
+        repo:'openclaw/openclaw',
+        question:'How should OpenClaw prevent agents from accessing raw secret values while still allowing them to use credentials for authorized operations?',
+        plans:[{label:'Implement a masked-secret architecture where references resolve at runtime, outputs redact in transit, and egress proxies isolate raw credentials'}],
+        items:[
+          {id:10659,type:'Issue',title:'Feature Request: Masked Secrets - Prevent Agent from Accessing Raw API Keys',why:'Core masked secrets cluster.'},
+          {id:135331,type:'Issue',title:'Extend protected secret egress to local Docker/Podman container sandboxes',why:'Extends masked-secret egress to Docker containers.'},
+          {id:163277,type:'Issue',title:'After I enter a secret in the iOS app, Telegram conversation stalls',why:'Telegram flow after secret entry.'},
+          {id:184221,type:'PR',title:'fix: replayed exec commands fail when secret-file reads are redacted',why:'Exec replay with secret redaction.'},
+          {id:221964,type:'Issue',title:'Discord: let a requester provide a credential without Control UI link',why:'Credential entry outside Control UI.'},
+          {id:999,type:'Issue',title:'Keyboard focus disappears on Tab',why:'Separate accessibility issue.',exclusion:'Accessibility'}
+        ]
+      },
+      plan:{
+        choice:0,
+        answer:'Implement a masked-secret architecture where references resolve at runtime, outputs redact in transit, and egress proxies isolate raw credentials',
+        reason:'Keep raw credentials isolated behind runtime redaction and egress proxies.',
+        rows:[
+          {action:'Keep'},{action:'Keep'},{action:'Keep'},{action:'Keep'},{action:'Keep'},{action:'Untouched'}
+        ]
+      },
+      buckets:{completed:[],waiting:[{id:10659}],actionNeeded:[],separate:[{id:999}]}
+    }]
+  }
+  const pr182216={
+    id:182216,repo:'openclaw/openclaw',type:'PR',
+    title:'fix: exec reviewer ignores configured fallback models',
+    body:'Closes #182183. Fixes exec auto-review requests human approval immediately when primary reviewer model is unavailable even when fallback models are configured.'
+  }
+  const riscv={
+    id:11977,repo:'openclaw/openclaw',type:'PR',
+    title:'feat: add linux/riscv64 Docker image to multi-platform build',
+    body:'Adds riscv64 Docker image support for openclaw runtime containers.'
+  }
+  const genuine={
+    id:230001,repo:'openclaw/openclaw',type:'Issue',
+    title:'Redact masked secret credentials in egress proxy logs',
+    body:'Raw secret values leaked in debug logs before transit redaction.'
+  }
+  const excMatch={
+    id:230002,repo:'openclaw/openclaw',type:'Issue',
+    title:'Keyboard focus skips primary button on Tab',
+    body:'Screen reader users lose focus when pressing Tab.'
+  }
+  assert.deepEqual(recallForThread(state,pr182216),[],'Exec fallback model PR must NOT match Masked Secrets D-1')
+  assert.deepEqual(recallForThread(state,riscv),[],'RISC-V Docker PR must NOT match Masked Secrets D-1')
+  const gHits=recallForThread(state,genuine)
+  assert.equal(gHits.length,1)
+  assert.equal(gHits[0].decision.id,'D-1')
+  assert.equal(gHits[0].matchType,'decision')
+  assert.ok(gHits[0].matched.some(m=>/secret|redact|credential|egress/.test(m)))
+  const eHits=recallForThread(state,excMatch)
+  assert.equal(eHits.length,1)
+  assert.equal(eHits[0].matchType,'exception')
+  assert.ok(recallDecisions(state,'masked secrets').length>=1,'Manual search stays permissive')
+})
+
+test('activity_log redacts secrets, tracks Executed vs Simulated effects, and supports source/hideSimulated/errorsOnly filters',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-log-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{adapters:{reader:feed.reader,writer:null},privateRepo:repo})
+  t.after(()=>db.close())
+  db.updateSettings({dryRun:true})
+  await db.load({repo,limit:5,includePRs:true})
+  const g=db.joinCase({
+    maintainer:true,question:'Should New session follow the shared button style?',answer:'Keep shared style',
+    items:db.list().inbox.slice(0,3).map(r=>({key:r.packet.key,version:r.version,scope:r.packet.id===3?'exception':'member',reason:'Grouped'}))
+  })
+  const saved=db.saveCase({
+    maintainer:true,operationId:'op_test1',id:g.id,version:g.version,choice:0,due:'2026-12-30',reason:'Keep shared style',
+    rows:[
+      {key:repo+'#1',action:'Close',closeReason:'completed',reason:'Fixed',reply:'Thanks! Closing as completed.',next:'Done'},
+      {key:repo+'#2',action:'Keep',holdReason:'await_pr',reason:'Hold',reply:'',next:'Check PR'},
+      {key:repo+'#3',action:'Untouched',reason:'Separate',reply:'',next:''}
+    ]
+  },true)
+  await db.runDecision({id:saved.id,operationId:'op_test1',dryRun:false})
+  db.logEvent({source:'github',action:'Auth test with ghp_SecretToken1234567890',target:'GET /user',effect:'failed',status:'error',detail:{authorization:'Bearer supersecrettoken123456',msg:'sk-liveSecretKey9876543210'}})
+
+  const all=db.getLogs()
+  assert.ok(all.length>=4)
+  assert.ok(all.some(e=>e.source==='github'&&e.effect==='executed'&&e.status==='200'),'Preflight GET logged as Executed')
+  assert.ok(all.some(e=>e.source==='github'&&e.effect==='simulated'&&e.status==='dry_run'),'Simulated write logged as Simulated')
+  assert.ok(all.some(e=>e.source==='database'&&e.effect==='executed'),'DB save logged as Executed')
+  const errRow=db.getLogs({errorsOnly:true})[0]
+  assert.ok(errRow)
+  assert.ok(!JSON.stringify(errRow).includes('SecretToken1234567890'),'Must redact ghp_ tokens')
+  assert.ok(!JSON.stringify(errRow).includes('supersecrettoken123456'),'Must strip authorization fields')
+  assert.ok(!JSON.stringify(errRow).includes('liveSecretKey9876543210'),'Must redact sk- keys')
+  assert.ok(db.getLogs({hideSimulated:true}).every(e=>e.effect!=='simulated'),'hideSimulated filters simulated entries')
+  assert.ok(db.getLogs({source:'database'}).every(e=>e.source==='database'),'source filter works')
+})
+
+test('Follow-up lifecycle: linkDecisionPr reconciles GitHub auto-closures, applyFollowUp supports Completed/Not planned/Close PR/Stop tracking, and openPrSession logs Session event',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-fu13-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const writes=[]
+  let issue1ClosedExternally=false
+  const reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,default_branch:'main',private:true,permissions:{push:true}}
+    if(path==='repos/'+repo+'/pulls/99'){
+      return {number:99,title:'Unified shared button PR',html_url:'https://github.com/'+repo+'/pull/99',state:'closed',merged:true,merged_at:'2026-12-21T10:00:00Z',draft:false,user:{login:'maintainer'},base:{ref:'main'}}
+    }
+    if(path==='repos/'+repo+'/issues/1'&&issue1ClosedExternally){
+      return {...(await feed.reader(path)),state:'closed',closed_at:'2026-12-21T10:00:01Z'}
+    }
+    return feed.reader(path)
+  }
+  const writer=async(method,path,body)=>{
+    writes.push({method,path,body})
+    if(path.endsWith('/comments'))return {id:700+writes.length,html_url:'https://github.com/'+repo+'/issues/2#issuecomment-700',created_at:'2026-12-21T11:00:00Z'}
+    return {state:body.state||'closed',closed_at:'2026-12-21T11:00:01Z'}
+  }
+  const db=desk(dir,{adapters:{reader,writer},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:5,includePRs:true})
+  const g=db.joinCase({
+    maintainer:true,question:'Should New session follow the shared button style?',answer:'Use shared button token',
+    items:db.list().inbox.slice(0,3).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Grouped'}))
+  })
+  const saved=db.saveCase({
+    maintainer:true,id:g.id,version:g.version,choice:0,due:'2026-12-30',reason:'Wait for unified PR',
+    rows:[
+      {key:repo+'#1',action:'Keep',holdReason:'track_pr',reason:'Track',reply:'',next:'Check merge'},
+      {key:repo+'#2',action:'Keep',holdReason:'await_pr',reason:'Hold PR',reply:'',next:'Check merge'},
+      {key:repo+'#3',action:'Keep',holdReason:'track_pr',reason:'Track',reply:'',next:'Check merge'}
+    ]
+  },true)
+
+  // Issue #1 was auto-closed by GitHub when PR #99 merged -> linkDecisionPr must reconcile it!
+  issue1ClosedExternally=true
+  const linked=await db.linkDecisionPr({id:saved.id,prRef:'#99'})
+  assert.equal(linked.meta.linkedPr.number,99)
+  assert.equal(linked.meta.linkedPr.mergedToDefault,true)
+  assert.equal(linked.reconciledClosed,1,'Must reconcile externally closed Issue #1 on PR merge')
+
+  // Apply Follow-up pass: Close PR #2 (no state_reason!) + Close #3 as Completed (state_reason: 'completed')!
+  const pass=await db.applyFollowUp({
+    id:saved.id,
+    actions:[
+      {key:repo+'#2',intent:'close_pr',reply:'Thanks for PR #2 — consolidated into #99 with credit.'},
+      {key:repo+'#3',intent:'close_completed',reply:'Fixed in #99 — closing as completed.'}
+    ]
+  })
+  assert.equal(pass.succeeded,2)
+  assert.equal(pass.failed,0)
+  const patchPr=writes.find(w=>w.method==='PATCH'&&w.path.endsWith('/issues/2'))
+  const patchIssue=writes.find(w=>w.method==='PATCH'&&w.path.endsWith('/issues/3'))
+  assert.deepEqual(patchPr.body,{state:'closed'},'PR closes without issue state_reason')
+  assert.deepEqual(patchIssue.body,{state:'closed',state_reason:'completed'},'Issue Close Completed sets state_reason=completed')
+
+  const after=db.list().groupHistory.find(e=>e.id===saved.id)
+  assert.equal(after.progress.closed,3)
+  assert.equal(after.progress.closedExternal,1)
+  assert.equal(after.pending.length,0,'Decision fully complete')
+
+  // openPrSession seeds Gateway session and appends Session log entry
+  const prChat=await db.openPrSession({kind:'decision',id:saved.id},{
+    chatBase:'https://desk.example/chat',
+    seedFn:async({sessionKey})=>({sessionKey,sessionId:'pr-s1',seededAt:'2026-12-21T11:05:00Z'})
+  })
+  assert.match(prChat.url,/\/chat\?session=agent%3Amain%3Aclawback-pr-/)
+  assert.ok(db.getLogs({source:'session'}).some(e=>e.action.includes('Seeded PR handoff chat')))
+})
+
+test('consult model discovery filters out ACP/unavailable models, resolves Automatic cleanly, and retries unsupported thinking levels',async()=>{
+  const {consult,discoverModels,normalizeModelRef,resolveAutoModel,selectThinkingLevel}=await import('./template/plugin/consult.js')
+  assert.equal(normalizeModelRef(''),'')
+  assert.equal(normalizeModelRef('Automatic'),'')
+  assert.equal(normalizeModelRef('openai/gpt-6-luna'),'openai/gpt-6-luna')
+  assert.equal(normalizeModelRef('qwen3.6:35b-a3b-nvfp4',{allowBareLegacy:true}),'ollama/qwen3.6:35b-a3b-nvfp4')
+  assert.throws(()=>normalizeModelRef('bad model name'),/provider\/model/i)
+  assert.throws(()=>normalizeModelRef('bare-name'),/provider\/model/i)
+
+  assert.equal(selectThinkingLevel(['off','low','high']),'off')
+  assert.equal(selectThinkingLevel(['low','medium','high']),'low')
+  assert.equal(selectThinkingLevel([]),null)
+
+  const catalog=await discoverModels({
+    forceRefresh:true,
+    runCli:async args=>{
+      if(args[0]==='gateway'){
+        return {code:0,stderr:'',stdout:JSON.stringify({models:[
+          {provider:'google',id:'gemini-4-neon',name:'Gemini Neon',providerName:'Google AI Studio',local:false,available:true,tags:['default'],thinkingLevels:[{id:'off'},{id:'high'}],agentRuntime:{id:'openclaw'}},
+          {provider:'acp-antigravity',id:'claude-opus-5-5',name:'Claude Opus 5.5',available:true,agentRuntime:{id:'acp-antigravity'}},
+          {provider:'openai',id:'gpt-6-luna',name:'GPT-6 Luna',providerName:'OpenAI',local:false,available:true,tags:['configured'],thinkingLevels:[{id:'low'},{id:'high'}],agentRuntime:{id:'codex'}},
+          {provider:'openai',id:'gpt-5.5',name:'GPT-5.5',providerName:'OpenAI',local:false,available:false,agentRuntime:{id:'codex'}},
+          {provider:'ollama',id:'qwen3.6:35b-a3b-nvfp4',name:'Qwen 3.6 35B',providerName:'Ollama',local:true,available:true,tags:['configured'],thinkingLevels:[{id:'off'},{id:'high'}],agentRuntime:{id:'openclaw'}}
+        ]})}
+      }
+      return {code:0,stderr:'',stdout:JSON.stringify({
+        resolvedDefault:'google/gemini-4-neon',
+        utilityModel:{ref:'openai/gpt-6-luna',source:'config'},
+        utilityFallbacks:['ollama/qwen3.6:35b-a3b-nvfp4']
+      })}
+    }
+  })
+  assert.equal(catalog.source,'gateway')
+  assert.deepEqual(catalog.models.map(m=>m.key).sort(),['google/gemini-4-neon','ollama/qwen3.6:35b-a3b-nvfp4','openai/gpt-6-luna'])
+  assert.equal(catalog.autoResolved,'openai/gpt-6-luna','Automatic resolves to configured OpenClaw utility model first')
+  assert.equal(catalog.autoSource,'utility')
+  assert.equal(resolveAutoModel({models:catalog.models,defaultModel:'google/gemini-4-neon',utilityModel:null,envOverride:''}).model,'google/gemini-4-neon')
+
+  // Verify consult() calls `openclaw infer model run --prompt-stdin --json` and transparently retries when a model rejects --thinking off
+  const calls=[]
+  const reply=await consult('Judge this case','openai/gpt-6-luna',undefined,{
+    runCli:async(args,{stdin})=>{
+      calls.push({args,stdin})
+      if(args.includes('off')){
+        return {code:1,stdout:JSON.stringify({ok:false,error:{message:'Thinking level "off" is not supported for openai/gpt-6-luna. Use one of: low, medium, high.'}}),stderr:''}
+      }
+      if(args.includes('minimal')){
+        return {code:1,stdout:JSON.stringify({ok:false,error:{message:'Thinking level "minimal" is not supported for openai/gpt-6-luna.'}}),stderr:''}
+      }
+      return {code:0,stdout:JSON.stringify({ok:true,provider:'openai',model:'gpt-6-luna',outputs:[{text:'```json\n{"ok":true}\n```'}]}),stderr:''}
+    }
+  })
+  assert.equal(reply,'{"ok":true}')
+  assert.equal(calls.length,3,'Retries off -> minimal -> low cleanly')
+  assert.ok(calls[2].args.includes('--model')&&calls[2].args.includes('openai/gpt-6-luna'))
+  assert.ok(calls[2].args.includes('low'))
+  assert.equal(calls[2].stdin,'Judge this case')
+})
+
+test('desk persists AI model selection across restart, switches inference model & cache key, and feeds review chat',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-model-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const mockCatalog={
+    models:[
+      {key:'ollama/qwen3.6:35b-a3b-nvfp4',id:'qwen3.6:35b-a3b-nvfp4',name:'Qwen 3.6',provider:'ollama',providerName:'Ollama',local:true,tags:['configured'],thinkingLevels:['off','high']},
+      {key:'google/gemini-3.5-flash-lite',id:'gemini-3.5-flash-lite',name:'Gemini 3.5 Flash-Lite',provider:'google',providerName:'Google AI Studio',local:false,tags:['utility'],thinkingLevels:['off','low']}
+    ],
+    defaultModel:'google/gemini-3.5-flash-lite',
+    utilityModel:'google/gemini-3.5-flash-lite',
+    utilityFallbacks:[],
+    envOverride:null,
+    autoResolved:'google/gemini-3.5-flash-lite',
+    autoSource:'utility',
+    source:'gateway',
+    at:'2026-12-21T12:00:00Z'
+  }
+  const db1=desk(dir,{adapters:{reader:feed.reader,writer:null,discoverModels:async()=>mockCatalog},privateRepo:repo})
+  await db1.load({repo,limit:3,includePRs:true})
+  const first=db1.list().inbox[0]
+
+  // 1. Default is Automatic -> resolves to utility model (google/gemini-3.5-flash-lite)
+  assert.equal(db1.getSettings().model,'')
+  const seenModels=[]
+  const fakeRun=async(_prompt,model)=>{
+    seenModels.push(model)
+    return JSON.stringify({action:'Keep open',summary:'Needs design check.',reason:'Concrete trade-off.',unknowns:['Check mobile'],nextCheck:'Verify on mobile'})
+  }
+  const a1=await db1.adviseSingleThread({key:first.packet.key,version:first.version},{run:fakeRun})
+  assert.equal(a1.model,'google/gemini-3.5-flash-lite')
+  assert.equal(seenModels[0],'google/gemini-3.5-flash-lite')
+
+  // 2. Switch model to ollama/qwen3.6:35b-a3b-nvfp4 -> persists and bypasses old model cache
+  const updated=db1.updateSettings({model:'ollama/qwen3.6:35b-a3b-nvfp4'})
+  assert.equal(updated.model,'ollama/qwen3.6:35b-a3b-nvfp4')
+  const a2=await db1.adviseSingleThread({key:first.packet.key,version:first.version},{run:fakeRun})
+  assert.equal(a2.model,'ollama/qwen3.6:35b-a3b-nvfp4')
+  assert.equal(seenModels[1],'ollama/qwen3.6:35b-a3b-nvfp4','Must invoke new model instead of serving cached answer from previous model')
+
+  let chatModel=null
+  await db1.openReviewChat({kind:'thread',key:first.packet.key},{
+    chatBase:'https://desk.example/chat',
+    seedFn:async({sessionKey,model})=>{chatModel=model;return {sessionKey,sessionId:'s1',seededAt:'2026-12-21T12:00:00Z'}}
+  })
+  assert.equal(chatModel,'ollama/qwen3.6:35b-a3b-nvfp4')
+  db1.close()
+
+  // 3. Reopen desk from SQLite -> model setting survives restart!
+  const db2=desk(dir,{adapters:{reader:feed.reader,writer:null,discoverModels:async()=>mockCatalog},privateRepo:repo})
+  t.after(()=>db2.close())
+  assert.equal(db2.getSettings().model,'ollama/qwen3.6:35b-a3b-nvfp4')
+  const mList=await db2.getModels()
+  assert.equal(mList.selected,'ollama/qwen3.6:35b-a3b-nvfp4')
+  assert.equal(mList.models.length,2)
+  assert.equal(db2.updateSettings({model:''}).model,'','Resets cleanly to Automatic')
+})
+
+test('canonical closure reasons (Superseded by, Duplicate, Fixed on main, Solved differently) persist in cases and map accurately to GitHub state_reason',async t=>{
+  const {CANONICAL_CLOSE_REASONS,closeReasonNeedsRef,closeReasonToGithubState,closureReplyFor,formatCloseReason}=await import('./template/plugin/workflow.js')
+  assert.ok(CANONICAL_CLOSE_REASONS.includes('Superseded by'))
+  assert.ok(CANONICAL_CLOSE_REASONS.includes('Duplicate'))
+  assert.ok(CANONICAL_CLOSE_REASONS.includes('Fixed on main'))
+  assert.equal(closeReasonNeedsRef('Superseded by'),true)
+  assert.equal(closeReasonNeedsRef('Duplicate'),true)
+  assert.equal(closeReasonNeedsRef('Not planned'),false)
+  assert.equal(closeReasonToGithubState('Fixed on main'),'completed')
+  assert.equal(closeReasonToGithubState('Solved differently'),'completed')
+  assert.equal(closeReasonToGithubState('Superseded by'),'not_planned')
+  assert.equal(closeReasonToGithubState('Duplicate'),'not_planned')
+  assert.equal(formatCloseReason('Superseded by','123'),'Superseded by #123')
+  assert.equal(formatCloseReason('Duplicate','#456'),'Duplicate of #456')
+  assert.match(closureReplyFor({id:2,type:'PR',author:'bob',title:'Fix button'},'Superseded by','99',''),/superseded by #99/i)
+  assert.match(closureReplyFor({id:1,type:'Issue',title:'Blue button'},'Duplicate','#10',''),/duplicate of #10/i)
+
+  const dir=mkdtempSync(join(tmpdir(),'clawback-v15-close-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const writes=[]
+  const writer=async(method,path,body)=>{
+    writes.push({method,path,body})
+    if(path.endsWith('/comments'))return {id:800+writes.length,html_url:'https://github.com/'+repo+'/issues/1#issuecomment-800',created_at:'2026-12-21T12:00:00Z'}
+    return {state:body.state||'closed',closed_at:'2026-12-21T12:00:01Z'}
+  }
+  const db=desk(dir,{adapters:{reader:feed.reader,writer},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:5,includePRs:true})
+  const g=db.joinCase({
+    maintainer:true,question:'Close cluster test',answer:'Close all eligible',
+    items:db.list().inbox.slice(0,3).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Grouped'}))
+  })
+  const saved=db.saveCase({
+    maintainer:true,id:g.id,version:g.version,choice:0,due:'2026-12-30',reason:'Canonical closure reasons',
+    rows:[
+      {key:repo+'#1',action:'Close',closeCategory:'Superseded by',closeRef:'99',reason:'Superseded by #99',reply:'Closing as superseded by #99.'},
+      {key:repo+'#2',action:'Keep',holdReason:'await_pr',reason:'Hold PR',reply:'',next:'Check PR'},
+      {key:repo+'#3',action:'Keep',holdReason:'track_pr',reason:'Hold issue',reply:'',next:'Check main'}
+    ]
+  },true)
+  const entry=db.list().groupHistory.find(e=>e.id===saved.id)
+  assert.equal(entry.plan.rows[0].closeCategory,'Superseded by')
+  assert.equal(entry.plan.rows[0].closeRef,'#99')
+  assert.equal(entry.plan.rows[0].closeReason,'not_planned')
+
+  const pass=await db.applyFollowUp({
+    id:saved.id,
+    actions:[
+      {key:repo+'#1',intent:'close_superseded',closeRef:'#99',reply:'Superseded by #99.'},
+      {key:repo+'#2',intent:'close_superseded',closeRef:'#99',reply:'PR superseded by #99.'},
+      {key:repo+'#3',intent:'close_solved',closeRef:'#99',reply:'Solved differently in #99.'}
+    ]
+  })
+  assert.equal(pass.succeeded,3)
+  assert.equal(pass.failed,0)
+  const p1=writes.find(w=>w.method==='PATCH'&&w.path.endsWith('/issues/1'))
+  const p2=writes.find(w=>w.method==='PATCH'&&w.path.endsWith('/issues/2'))
+  const p3=writes.find(w=>w.method==='PATCH'&&w.path.endsWith('/issues/3'))
+  assert.deepEqual(p1.body,{state:'closed',state_reason:'not_planned'},'Superseded issue maps to not_planned')
+  assert.deepEqual(p2.body,{state:'closed'},'Superseded PR sends no issue state_reason')
+  assert.deepEqual(p3.body,{state:'closed',state_reason:'completed'},'Solved differently issue maps to completed')
+})
+
+test('main verification: Layer 1 checkAgainstMain + Layer 2 openVerifySession with custom verificationPrompt + re-evaluation with pasted findings',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-v15-verify-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,default_branch:'main',private:true,permissions:{push:true}}
+    if(path==='repos/'+repo+'/commits/main')return {sha:'abcdef1234567890abcdef1234567890abcdef12',commit:{author:{date:'2026-12-21T14:00:00Z'},message:'fix(ui): unify New session button color (#88)'}}
+    if(path==='repos/'+repo+'/pulls/2')return {...(await feed.reader(path)),mergeable:false,mergeable_state:'dirty'}
+    if(path.startsWith('repos/'+repo+'/compare/'))return {status:'diverged',behind_by:4,ahead_by:1}
+    if(path.startsWith('search/issues?')&&path.includes('is%3Amerged')){
+      return {items:[{number:88,title:'fix(ui): unify New session button color',html_url:'https://github.com/'+repo+'/pull/88',closed_at:'2026-12-21T13:50:00Z'}]}
+    }
+    return feed.reader(path)
+  }
+  const db1=desk(dir,{adapters:{reader,writer:null},privateRepo:repo})
+  await db1.load({repo,limit:5,includePRs:true})
+  const inbox=db1.list().inbox
+  const g=db1.joinCase({
+    maintainer:true,question:'Should New session follow the shared button style?',answer:'Keep shared style',
+    items:inbox.slice(0,2).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Related'}))
+  })
+
+  // Custom verification prompt persists across restart
+  const customPrompt='Run pnpm test ui/button.test.ts in an isolated Crabbox container and report the commit SHA.'
+  const sUp=db1.updateSettings({verificationPrompt:customPrompt})
+  assert.equal(sUp.verificationPrompt,customPrompt)
+
+  // Layer 1 automatic mainCheck feeds into adviseGroupCase
+  const seenPrompts=[]
+  const fakeRun=async prompt=>{
+    seenPrompts.push(prompt)
+    if(prompt.includes('"liveVerification"')&&prompt.includes('no longer reproduces')){
+      return JSON.stringify({
+        outcome:'Close cluster',
+        closeCategory:'Fixed on main',
+        closeRef:'#88',
+        summary:'Confirmed fixed on main in #88 via live verification.',
+        reason:'Live test confirmed the reported bug no longer reproduces on abcdef1234.',
+        closeRationale:'Thanks! Confirmed fixed on main via #88, closing as completed.',
+        unknowns:[],
+        nextCheck:'Done'
+      })
+    }
+    return JSON.stringify({
+      outcome:'Open superseding PR',
+      summary:'PR #2 has conflicts and recent PR #88 may already overlap.',
+      reason:'Verify on main before acting.',
+      prStrategy:{verdict:'supersede',summary:'Check #88 before superseding PR #2.',prs:[{id:2,status:'close',closeCategory:'Superseded by',closeRef:'#88',note:'Superseded by #88'}]},
+      unknowns:['Does #88 cover all cases?'],
+      nextCheck:'Verify against main'
+    })
+  }
+  const adv1=await db1.adviseGroupCase({id:g.id},{run:fakeRun,reader})
+  assert.equal(adv1.mainCheck.mainSha,'abcdef1234')
+  assert.equal(adv1.mainCheck.prChecks[0].mergeable,false)
+  assert.equal(adv1.mainCheck.prChecks[0].behindBy,4)
+  assert.equal(adv1.mainCheck.recentMerged[0].id,88)
+  assert.equal(adv1.prStrategy.prs[0].closeCategory,'Superseded by')
+  assert.equal(adv1.prStrategy.prs[0].closeRef,'#88')
+  assert.match(seenPrompts[0],/abcdef1234/)
+
+  // Layer 2 openVerifySession injects custom prompt + main SHA + thread list into dedicated session
+  let seededBrief=''
+  const vSession=await db1.openVerifySession({kind:'group',id:g.id},{
+    chatBase:'https://desk.example/chat',
+    seedFn:async({sessionKey,brief})=>{seededBrief=brief;return {sessionKey,sessionId:'vs1',seededAt:'2026-12-21T14:10:00Z'}}
+  })
+  assert.match(vSession.url,/clawback-verify-/)
+  assert.ok(seededBrief.includes(customPrompt),'Verification session must include custom Settings prompt')
+  assert.ok(seededBrief.includes('abcdef1234'),'Verification session must include checked main SHA')
+
+  // Re-evaluate with pasted live test findings -> invalidates old cache & updates cluster outcome!
+  const adv2=await db1.adviseGroupCase({id:g.id,verification:'Checked commit abcdef1234: button fix from #88 passes pnpm test and bug no longer reproduces.'},{run:fakeRun,reader})
+  assert.equal(seenPrompts.length,2,'Pasting live verification findings must invalidate previous advice cache')
+  assert.equal(adv2.outcome,'Close cluster')
+  assert.equal(adv2.closeCategory,'Fixed on main')
+  assert.equal(adv2.closeRef,'#88')
+  assert.ok(db1.list().groupVerification[g.id]?.summary.includes('abcdef1234'))
+  db1.close()
+
+  // Reopen desk -> custom prompt & verification report survive restart!
+  const db2=desk(dir,{adapters:{reader,writer:null},privateRepo:repo})
+  t.after(()=>db2.close())
+  assert.equal(db2.getSettings().verificationPrompt,customPrompt)
+  assert.ok(db2.list().groupVerification[g.id]?.summary.includes('abcdef1234'))
+})
+
+test('multi-repo createRepoManager auto-migrates root DB, isolates per-repo SQLite stores, switches cleanly, and syncs shared model/theme',async t=>{
+  const {createRepoManager}=await import('./template/plugin/repos.js')
+  const dir=mkdtempSync(join(tmpdir(),'clawback-multirepo-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+
+  const readApi=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,private:false,default_branch:'main',permissions:{push:false}}
+    if(path==='repos/PollyBot13/clawback-sandbox')return {full_name:'PollyBot13/clawback-sandbox',private:true,default_branch:'main',permissions:{push:true}}
+    return feed.reader(path)
+  }
+  const writeApi=async()=>({state:'closed'})
+
+  // Pre-seed an existing root single-repo SQLite DB (simulating existing install!)
+  const pre=desk(dir,{adapters:{reader:readApi,writer:null}})
+  await pre.connectRepo({repo},{readApi,writeApi})
+  await pre.load({repo,limit:3,includePRs:true},readApi)
+  pre.close()
+
+  const mgr=await createRepoManager(dir,{readApi,writeApi})
+  t.after(()=>mgr.close())
+
+  // Zero-loss auto-migration preserved existing root repo!
+  assert.equal(mgr.activeRepo(),repo)
+  assert.equal(mgr.listRepos().length,1)
+  assert.equal(mgr.activeDesk().list().inbox.length,3)
+
+  // Add a 2nd writable repo -> isolated DB directory, zero interference with repo 1!
+  const added=await mgr.addRepo('PollyBot13/clawback-sandbox')
+  assert.equal(added.active,'PollyBot13/clawback-sandbox')
+  assert.equal(added.created,true)
+  assert.equal(added.repos.length,2)
+  assert.equal(mgr.activeDesk().list().inbox.length,0,'New repo starts with clean isolated inbox')
+
+  // Sync shared AI model across both repos
+  mgr.activeDesk().updateSettings({model:'openai/gpt-6-luna'})
+  mgr.syncSharedSetting({model:'openai/gpt-6-luna'},mgr.activeDesk())
+  assert.equal(mgr.deskForRepo(repo).getSettings().model,'openai/gpt-6-luna')
+
+  // Switch back -> repo 1 still has all 3 cases intact!
+  const sw=mgr.switchRepo(repo)
+  assert.equal(sw.active,repo)
+  assert.equal(mgr.activeDesk().list().inbox.length,3)
+
+  // Remove 2nd repo -> cleanly unregisters without touching repo 1
+  const rem=mgr.removeRepo('PollyBot13/clawback-sandbox')
+  assert.equal(rem.repos.length,1)
+  assert.equal(rem.active,repo)
+})
+
+test('background Jobs manager + verifyAgainstMain runs verification turn, saves report, and updates OpenClaw advice automatically',async t=>{
+  const {createJobManager}=await import('./template/plugin/jobs.js')
+  const jobs=createJobManager()
+
+  // Job deduplication + progress + clickable completion link + dismiss
+  let release
+  const gate=new Promise(r=>{release=r})
+  const first=jobs.start({dedupeKey:'verify:r:g:1',repo:'openclaw/openclaw',kind:'verify',title:'Verify case #1',href:'#group/g1'},async({progress})=>{
+    progress('Running tests on main')
+    await gate
+    return {href:'#group/g1',summary:'Confirmed fixed on main @ deadbeef.'}
+  })
+  assert.equal(first.deduped,false)
+  assert.equal(first.job.status,'running')
+  const dup=jobs.start({dedupeKey:'verify:r:g:1',repo:'openclaw/openclaw',kind:'verify',title:'Verify case #1'},async()=>({}))
+  assert.equal(dup.deduped,true)
+  assert.equal(dup.job.id,first.job.id)
+  release()
+  await new Promise(r=>setTimeout(r,20))
+  const list=jobs.list()
+  assert.equal(list[0].status,'done')
+  assert.equal(list[0].href,'#group/g1')
+  assert.match(list[0].summary,/deadbeef/)
+  assert.equal(jobs.clearDone(),1)
+  assert.equal(jobs.list().length,0)
+
+  // verifyAgainstMain end-to-end on desk: checkAgainstMain -> runVerifyTurn -> adviseGroupCase
+  const dir=mkdtempSync(join(tmpdir(),'clawback-bgverify-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,default_branch:'main',private:true,permissions:{push:true}}
+    if(path==='repos/'+repo+'/commits/main')return {sha:'deadbeef1234567890deadbeef1234567890dead'}
+    return feed.reader(path)
+  }
+  const db=desk(dir,{adapters:{reader,writer:null},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:3,includePRs:true})
+  const g=db.joinCase({
+    maintainer:true,question:'Should New session follow the shared button style?',answer:'Keep shared style',
+    items:db.list().inbox.slice(0,2).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Related'}))
+  })
+  const stages=[]
+  const out=await db.verifyAgainstMain({kind:'group',id:g.id},{
+    reader,
+    chatBase:'https://desk.example/chat',
+    progress:s=>stages.push(s),
+    verifyFn:async({sessionKey,brief})=>{
+      assert.ok(brief.includes('deadbeef12'))
+      return {sessionKey,sessionId:'vs-bg',summary:'Checked deadbeef12: already fixed on main via PR #88.',verifiedAt:'2026-12-21T16:00:00Z'}
+    },
+    run:async prompt=>{
+      assert.ok(prompt.includes('already fixed on main via PR #88'))
+      return JSON.stringify({
+        outcome:'Close cluster',closeCategory:'Fixed on main',closeRef:'#88',
+        summary:'Confirmed fixed on main in #88.',reason:'Verified against main @ deadbeef12.',
+        closeRationale:'Thanks! Confirmed fixed on main in #88.',unknowns:[],nextCheck:'Done'
+      })
+    }
+  })
+  assert.equal(out.advice.outcome,'Close cluster')
+  assert.equal(out.advice.closeCategory,'Fixed on main')
+  assert.equal(out.advice.closeRef,'#88')
+  assert.ok(stages.length>=3)
+  assert.ok(db.list().groupVerification[g.id]?.summary.includes('deadbeef12'))
+  assert.equal(db.list().groupAdvice[g.id]?.outcome,'Close cluster')
+})
+
+test('Simulation mode permits cross-repo sandbox PR link on Follow-up and refreshDecisionPr detects live merge transition',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-crosspr-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  let prMerged=false
+  const crossReader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,private:false,default_branch:'main',permissions:{push:false}}
+    if(path==='repos/PollyBot13/clawback-sandbox')return {full_name:'PollyBot13/clawback-sandbox',default_branch:'main',permissions:{push:true}}
+    if(path==='repos/PollyBot13/clawback-sandbox/pulls/13'){
+      return {
+        number:13,title:'Dummy PR for D-3',html_url:'https://github.com/PollyBot13/clawback-sandbox/pull/13',
+        state:prMerged?'closed':'open',merged:prMerged,merged_at:prMerged?'2026-12-21T16:30:00Z':null,
+        draft:false,user:{login:'wmeerendonk'},base:{ref:'main'}
+      }
+    }
+    return feed.reader(path)
+  }
+  const db=desk(dir,{adapters:{reader:crossReader,writer:null}})
+  t.after(()=>db.close())
+  await db.connectRepo({repo},{readApi:crossReader})
+  await db.load({repo,limit:3,includePRs:true},crossReader)
+  const g=db.joinCase({
+    maintainer:true,question:'Telegram topic API?',answer:'One superseding PR',
+    items:db.list().inbox.slice(0,2).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Related'}))
+  })
+  const saved=db.saveCase({
+    maintainer:true,id:g.id,version:g.version,choice:0,due:'2026-12-30',reason:'Wait for PR',
+    rows:g.items.map(i=>({key:i.key,action:'Keep',holdReason:'track_pr',reason:'Track',reply:'',next:'Check PR'}))
+  },true)
+
+  // Simulation mode links cross-repo sandbox PR #13 cleanly!
+  const linked=await db.linkDecisionPr({id:saved.id,prRef:'https://github.com/PollyBot13/clawback-sandbox/pull/13'},{reader:crossReader})
+  assert.equal(linked.meta.linkedPr.repo,'PollyBot13/clawback-sandbox')
+  assert.equal(linked.meta.linkedPr.number,13)
+  assert.equal(linked.meta.linkedPr.state,'open')
+  assert.equal(linked.meta.linkedPr.mergedToDefault,false)
+
+  // Live merge happens on GitHub -> refreshDecisionPr detects transition immediately!
+  prMerged=true
+  const ref=await db.refreshDecisionPr({id:saved.id},{reader:crossReader})
+  assert.equal(ref.changed,true)
+  assert.equal(ref.meta.linkedPr.mergedToDefault,true)
+  assert.equal(ref.meta.linkedPr.state,'merged')
+})
+
+test('v17 regressions: LIVE saveCase suppresses stale local closure warning, timeline PR xrefs surface as leads, standalone PR diff review works, and applyFollowUp emits progress + selectChoice passes through jobs',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-v17-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const feed=makeFeed()
+  const v17Reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,private:true,default_branch:'main',permissions:{push:true}}
+    if(path.startsWith('repos/'+repo+'/issues/1/timeline')){
+      return [{event:'cross-referenced',source:{issue:{number:2,state:'open',pull_request:{url:'https://api.github.com/repos/'+repo+'/pulls/2'},repository:{full_name:repo}}}}]
+    }
+    if(path==='repos/'+repo+'/pulls/2/files?per_page=100'){
+      return [{filename:'src/button.js',additions:5,deletions:1,patch:'@@ -1,1 +1,5 @@\n+export const primary=true'}]
+    }
+    return feed.reader(path)
+  }
+  const writer={
+    comment:async()=>({id:99,html_url:'https://github.com/'+repo+'/issues/1#issuecomment-99'}),
+    closeIssue:async()=>({state:'closed',state_reason:'completed'}),
+    closePr:async()=>({state:'closed'}),
+    reopenIssue:async()=>({state:'open'}),
+    reopenPr:async()=>({state:'open'})
+  }
+  const db=desk(dir,{adapters:{reader:v17Reader,writer}})
+  t.after(()=>db.close())
+  await db.connectRepo({repo},{readApi:v17Reader,writeApi:writer})
+  await db.load({repo,limit:3,includePRs:true},v17Reader)
+
+  // 1) Timeline cross-referenced PR #2 surfaces automatically on Issue #1 leads!
+  const row1=db.list().inbox.find(r=>r.packet.id===1)
+  assert.ok(row1.packet.linkedPrs?.some(p=>p.id===2),'timeline PR #2 should attach to Issue #1')
+
+  // 2) Standalone PR #2 can be opened directly in inline diff review!
+  const prRow=db.list().inbox.find(r=>r.packet.id===2)
+  const reviewed=await db.review({key:prRow.packet.key,version:prRow.version,pr:2},v17Reader)
+  assert.equal(reviewed.patch.id,2)
+  assert.equal(reviewed.patch.files.length,1)
+
+  // 3) LIVE saveCase does NOT attach stale "Local closure proposal only" warning!
+  const g=db.joinCase({
+    maintainer:true,question:'Button styling?',answer:'Shared token',
+    items:db.list().inbox.slice(0,2).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Related'}))
+  })
+  const saved=db.saveCase({
+    maintainer:true,id:g.id,version:g.version,choice:0,due:'2026-12-30',reason:'Closing #1 now',
+    rows:[
+      {key:g.items[0].key,action:'Close',closeCategory:'Fixed on main',reason:'Fixed',reply:'Thanks! Fixed on main.',next:'Done'},
+      {key:g.items[1].key,action:'Keep',holdReason:'await_pr',reason:'Track',reply:'',next:'Check PR'}
+    ]
+  },true)
+  const hist=db.list().groupHistory.find(e=>e.id===saved.id)
+  assert.ok(!(hist.plan.warnings||[]).some(w=>/Local closure proposal only/i.test(w)),'LIVE save should not emit local closure warning')
+
+  // 4) applyFollowUp emits progress callback per action
+  const stages=[]
+  await db.applyFollowUp({
+    id:saved.id,
+    actions:[{key:g.items[1].key,intent:'stop_tracking'}],
+    progress:s=>stages.push(s)
+  },{reader:v17Reader,writer})
+  assert.ok(stages.some(s=>s.includes('1 of 1')),'applyFollowUp should report progress')
+
+  // 5) createJobManager preserves selectChoice metadata on completed evaluate job
+  const {createJobManager}=await import('./template/plugin/jobs.js')
+  const jm=createJobManager()
+  const started=jm.start({dedupeKey:'eval:1',repo,kind:'evaluate',title:'Eval',href:'#group/x'},async()=>({href:'#group/x',summary:'Done',selectChoice:2}))
+  await new Promise(r=>setTimeout(r,25))
+  const doneJob=jm.list().find(j=>j.id===started.job.id)
+  assert.equal(doneJob.status,'done')
+  assert.equal(doneJob.selectChoice,2)
+})
+
+test('v18 fixes: cross-batch evaluate dedup, jobs Retry, blocked PR refresh-head + retry close, per-PR decision chat, multi-repo plugin tools',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-v18-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+
+  // 1) Cross-batch evaluatePolicy disambiguates accidental identical replies across batches cleanly!
+  const {evaluatePolicy}=await import('./template/plugin/deliberation.js')
+  const bigGroup={
+    id:'g-big',question:'How should topic lifecycle work?',
+    items:[1,2,3,4,5,6].map(id=>({
+      key:'o/r#'+id,id,type:id>=4?'PR':'Issue',title:'Topic action '+id,
+      body:'Detailed request or PR body for thread '+id+' covering topic management.',
+      why:'Related to topic lifecycle '+id,updated:'2026-12-20T00:00:00Z',
+      head:id>=4?'aaa'+id:'','base':id>=4?'bbb0':'',
+      actions:id>=4?['Close','Ask','Review','Keep']:['Close','Ask','Keep']
+    }))
+  }
+  let sawAvoidRepeating=false
+  const evalOut=await evaluatePolicy(bigGroup,'Ship one unified topic lifecycle API with admin checks.',{
+    run:async prompt=>{
+      if(prompt.includes('avoidRepeating'))sawAvoidRepeating=true
+      const d=JSON.parse(prompt.split('Data: ')[1].split('\nValidation failed')[0])
+      if(d.proposedPolicy){
+        return JSON.stringify({caseFor:'Unified API stays coherent.',advice:'Adopt',reason:'Fits all 6 threads.',cost:'Extra review.',objection:'Admin checks add friction.',revisit:'Verify delete safeguards.',refs:[1,4]})
+      }
+      if(d.audit)return JSON.stringify({corrections:[]})
+      if(d.threads){
+        return JSON.stringify({rows:d.threads.map((x,i)=>({
+          id:x.id,action:x.type==='PR'?'Review':'Keep',
+          reason:'Aligned with unified API.',
+          reply:i===0?'Under this proposed policy, we would carry this forward in the unified topic PR.':'Under this policy, we would verify '+x.id+' separately.',
+          next:'Check unified PR coverage.'
+        }))})
+      }
+      return JSON.stringify({summary:'Combined summary',ids:bigGroup.items.map(i=>i.id)})
+    }
+  })
+  assert.ok(sawAvoidRepeating,'second drafting chunk should receive avoidRepeating prior replies')
+  assert.equal(evalOut.rows.length,6)
+  assert.equal(new Set(evalOut.rows.map(r=>r.reply.toLowerCase())).size,6,'all 6 replies should remain distinct')
+
+  // 2) createJobManager exposes canRetry + retryPayloadFor on failed jobs
+  const {createJobManager}=await import('./template/plugin/jobs.js')
+  const jm=createJobManager()
+  const retryPayload={kind:'evaluate',id:'g-big',policy:'Ship unified API',repo:'o/r'}
+  const failRun=jm.start({dedupeKey:'eval:fail',repo:'o/r',kind:'evaluate',title:'Eval fail',href:'#group/g-big',retryPayload},async()=>{throw Error('boom')})
+  await new Promise(r=>setTimeout(r,25))
+  const failedSnap=jm.list().find(j=>j.id===failRun.job.id)
+  assert.equal(failedSnap.status,'error')
+  assert.equal(failedSnap.canRetry,true)
+  assert.deepEqual(jm.retryPayloadFor(failRun.job.id),retryPayload)
+
+  // 3) Blocked PR head-SHA drift preserves lastAttempt + drift, refreshDecisionItemHead updates head & retry closes PR!
+  const repo='owner/v18-repo'
+  let liveHead='a'.repeat(40)
+  const baseSha='b'.repeat(40)
+  let closedPrCalls=0, commentCalls=0
+  const v18Reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,private:true,default_branch:'main',permissions:{push:true}}
+    if(path.startsWith('search/issues'))return {items:[
+      {number:1,title:'Issue 1',body:'Need 1',state:'open',labels:[],updated_at:'2026-12-20T00:00:00Z',created_at:'2026-12-19T00:00:00Z',user:{login:'alice'},comments:0,html_url:'https://github.com/'+repo+'/issues/1'},
+      {number:2,title:'PR 2',body:'Fixes #1',state:'open',labels:[],updated_at:'2026-12-20T00:00:00Z',created_at:'2026-12-19T00:00:00Z',user:{login:'bob'},comments:0,pull_request:{},html_url:'https://github.com/'+repo+'/pull/2'}
+    ]}
+    if(path==='repos/'+repo+'/pulls/2')return {number:2,title:'PR 2',state:'open',updated_at:'2026-12-20T00:00:00Z',head:{sha:liveHead,repo:{full_name:repo}},base:{sha:baseSha,ref:'main',repo:{full_name:repo}},changed_files:2,additions:10,deletions:2,html_url:'https://github.com/'+repo+'/pull/2',user:{login:'bob'}}
+    if(path==='repos/'+repo+'/pulls/2/files?per_page=100')return [{filename:'a.js',additions:10,deletions:2,patch:'@@ -1 +1 @@\n+ok'}]
+    if(path==='repos/'+repo+'/issues/2')return {number:2,state:'open',locked:false,pull_request:{},comments:0}
+    if(path==='repos/'+repo+'/issues/1')return {number:1,state:'open',locked:false,comments:0}
+    if(path.includes('/timeline')||path.includes('/comments'))return []
+    return {}
+  }
+  const v18Writer=async(method,path)=>{
+    if(method==='POST'&&path.endsWith('/comments')){commentCalls++;return {id:501,html_url:'https://github.com/'+repo+'/pull/2#issuecomment-501',created_at:'2026-12-21T00:00:00Z'}}
+    if(method==='PATCH'&&path==='repos/'+repo+'/issues/2'){closedPrCalls++;return {state:'closed'}}
+    return {}
+  }
+  const db=desk(dir,{adapters:{reader:v18Reader,writer:v18Writer}})
+  t.after(()=>db.close())
+  await db.connectRepo({repo},{readApi:v18Reader,writeApi:v18Writer})
+  await db.load({repo,limit:5,includePRs:true},v18Reader)
+  const g=db.joinCase({
+    maintainer:true,question:'Shared PR workflow?',answer:'Consolidate into one PR',
+    items:db.list().inbox.map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Related'}))
+  })
+  const saved=db.saveCase({
+    maintainer:true,id:g.id,version:g.version,choice:0,due:'2026-12-30',reason:'Track PR',
+    rows:[
+      {key:g.items[0].key,action:'Keep',holdReason:'track_pr',reason:'Track',reply:'',next:'Await PR'},
+      {key:g.items[1].key,action:'Keep',holdReason:'await_pr',reason:'Track PR',reply:'',next:'Await PR'}
+    ]
+  },true)
+
+  // Move live PR head SHA -> attempt Close PR -> blocked with drift + lastAttempt preserved!
+  liveHead='c'.repeat(40)
+  const stagedReply='Thanks @bob! Closing PR #2 as superseded.'
+  const blockedRes=await db.applyFollowUp({
+    id:saved.id,
+    actions:[{key:g.items[1].key,intent:'close_superseded',reply:stagedReply}]
+  },{reader:v18Reader,writer:v18Writer})
+  assert.equal(blockedRes.failed,1)
+  assert.equal(blockedRes.results[0].receipt.status,'blocked')
+  assert.equal(blockedRes.results[0].receipt.lastAttempt.reply,stagedReply)
+  assert.equal(blockedRes.results[0].receipt.lastAttempt.close,true)
+  assert.equal(blockedRes.results[0].receipt.drift.live,liveHead)
+  assert.equal(closedPrCalls,0)
+
+  // Refresh PR head -> updates saved decision item head -> Retry now actually closes PR #2!
+  const refreshed=await db.refreshDecisionItemHead({id:saved.id,key:g.items[1].key},{reader:v18Reader})
+  assert.equal(refreshed.head,liveHead)
+  const retryRes=await db.applyFollowUp({
+    id:saved.id,
+    actions:[{key:g.items[1].key,intent:'retry',reply:stagedReply}]
+  },{reader:v18Reader,writer:v18Writer})
+  assert.equal(retryRes.succeeded,1)
+  assert.equal(retryRes.results[0].receipt.status,'closed')
+  assert.equal(commentCalls,1)
+  assert.equal(closedPrCalls,1)
+
+  // 4) Per-PR openPrSession includes parent decision policy & repo-scoped clawback_link_pr instruction!
+  let capturedBrief=''
+  await db.openPrSession({kind:'thread',key:g.items[1].key,decisionId:saved.id},{
+    seedFn:async({sessionKey,brief})=>{capturedBrief=brief;return {sessionKey,seededAt:'2026-12-21T00:00:00Z'}}
+  })
+  assert.match(capturedBrief,/Parent Clawback decision D-1/)
+  assert.match(capturedBrief,/Consolidate into one PR/)
+  assert.match(capturedBrief,/clawback_link_pr \(repo: "owner\/v18-repo", decisionId: 1/)
+
+  // 5) Multi-repo plugin tools (template/plugin/index.js) route clawback_recall to secondary repo cleanly!
+  const multiRoot=mkdtempSync(join(tmpdir(),'clawback-multi-tools-'))
+  t.after(()=>rmSync(multiRoot,{recursive:true,force:true}))
+  const {createRepoManager}=await import('./template/plugin/repos.js')
+  const {default:plugin}=await import('./template/plugin/index.js')
+  const cbRoot=join(multiRoot,'clawback')
+  const mgr=await createRepoManager(cbRoot,{readApi:async p=>({full_name:p.replace('repos/',''),private:true,default_branch:'main',permissions:{push:true}})})
+  await mgr.addRepo('owner/first-repo')
+  await mgr.addRepo('owner/second-repo')
+  // Seed a decision ONLY in owner/second-repo, then switch active back to owner/first-repo!
+  const secDb=mgr.deskForRepo('owner/second-repo')
+  await secDb.load({repo:'owner/second-repo',limit:2,includePRs:false},async p=>p.startsWith('search/')?{items:[{number:7,title:'Secondary memory leak',body:'Leak in worker',state:'open',labels:[],updated_at:'2026-12-20T00:00:00Z',created_at:'2026-12-19T00:00:00Z',user:{login:'dev'},comments:0,html_url:'https://github.com/owner/second-repo/issues/7'}]}:[])
+  const secRow=secDb.list().inbox[0]
+  await secDb.record({key:secRow.packet.key,version:secRow.version,action:'Keep open',reason:'Tracked in second-repo only',next:'Check heap snapshot',due:'2026-12-30'})
+  mgr.switchRepo('owner/first-repo')
+  mgr.close()
+
+  const registered=new Map()
+  plugin.register({
+    runtime:{state:{resolveStateDir:()=>multiRoot}},
+    registerTool:tDef=>registered.set(tDef.name,tDef),
+    registerGatewayMethod:()=>{}
+  })
+  const recallTool=registered.get('clawback_recall')
+  const activeRes=JSON.parse((await recallTool.execute('1',{query:'memory leak'})).content[0].text)
+  assert.equal(activeRes.results.length,0,'active first-repo should have 0 matches')
+  const secondRes=JSON.parse((await recallTool.execute('2',{repo:'owner/second-repo',query:'memory leak'})).content[0].text)
+  assert.equal(secondRes.results.length,1,'explicit repo param should query secondary repo DB')
+  assert.equal(registered.get('clawback_link_pr').parameters.properties.repo.type,'string')
+})

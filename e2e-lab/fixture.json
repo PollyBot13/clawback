@@ -1,0 +1,421 @@
+{
+  "generatedAt": "2026-12-21T17:23:42.515Z",
+  "count": 20,
+  "items": [
+    {
+      "slot": 1,
+      "upstream": 11414,
+      "type": "Issue",
+      "cluster": "telegram",
+      "role": "seed",
+      "title": "Message plugin: support Telegram forum topic management (create/edit/close/reopen)",
+      "labels": [
+        "enhancement",
+        "dedupe:parent",
+        "P2",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:needs-maintainer-review"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#11414` (sanitized E2E lab fixture).\n\n## Feature Request\n\n### Summary\nThe message plugin currently supports `send`, `edit`, `delete`, and `react` actions, but does not expose Telegram's forum topic management API.\n\n### Requested Actions\nAdd support for the following Telegram Bot API methods via the message plugin:\n\n- **`createForumTopic`** — create a new topic in a supergroup/forum\n- **`editForumTopic`** — rename or change icon of an existing topic\n- **`closeForumTopic`** — close a topic\n- **`reopenForumTopic`** — reopen a closed topic\n- **`deleteForumTopic`** — delete a topic\n\n### Suggested Interface\nCould be exposed as new `action` values on the `message` tool, e.g.:\n\n```\naction: \"create_topic\"    → params: channel, groupId, name, iconColor?, iconCustomEmojiId?\naction: \"edit_topic\"      → params: channel, groupId, threadId, name?, iconCustomEmojiId?\naction: \"close_topic\"     → params: channel, groupId, threadId\naction: \"reopen_topic\"    → params: channel, groupId, threadId\naction: \"delete_topic\"    → params: channel, groupId, threadId\n```\n\n### Use Case\nAgent needs to programmatically organize conversations into topics — e.g., creating a new topic for a project, archiving completed ones. Currently requires the human to manually create topics in Telegram and relay the ID back to the agent.\n\n### Context\n- Telegram Bot API reference: https://core.telegram.org/bots/api#forum\n- Only relevant for supergroups with topics enabled\n- Bot must be an admin with `can_manage_topics` permission",
+      "refs": []
+    },
+    {
+      "slot": 2,
+      "upstream": 217076,
+      "type": "Issue",
+      "cluster": "telegram",
+      "role": "sibling",
+      "title": "[Feature]: Quiet closeout for the current private Telegram topic",
+      "labels": [
+        "P3",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:fix-shape-clear",
+        "clawsweeper:needs-maintainer-review",
+        "clawsweeper:needs-product-decision"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#217076` (sanitized E2E lab fixture).\n\n### Summary\n\nAdd an opt-in way for a successful, quiet session closeout to remove only its current private Telegram topic, without deleting the OpenClaw transcript.\n\n### Problem to solve\n\nA private Telegram topic can represent one OpenClaw session. Once the session is saved and there is nothing to report, the user still has to remove the topic manually. Adding a generic delete action alone would not tell the closeout whether that session still has follow-up work.\n\n### Proposed solution\n\nKeep this off by default. When an authenticated owner explicitly requests closeout in a private topic, bind the operation to the receiving account and the thread explicitly present on the original Telegram update. Do not infer the destination from the reply route or accept a destination from the model. At terminal delivery, use a host-owned check that closeout succeeded and no queued follow-up or outstanding delivery remains. If the check cannot establish that, keep the topic and use the normal reply path.\n\nMake one `deleteForumTopic` request. Suppress the final reply only on a confirmed `true` result. On refusal or an unconfirmed result, do not repeat the deletion or fall back to the root chat. The OpenClaw session and transcript are unaffected.\n\n### Alternatives considered\n\nManual deletion is the safe fallback. A general topic-management action is useful in its own right, but it does not supply the current-turn authority or completion check. Prefer a narrow host contract over a plugin guessing from an empty reply or duplicating the bot credential.\n\n### Impact\n\nThis removes a repeated manual step for users who keep one private Telegram topic per task. It does not change ordinary replies, group topics, or existing installations that do not opt in.\n\n### Evidence and prior art\n\nTelegram documents [`deleteForumTopic`](https://core.telegram.org/bots/api#deleteforumtopic) for private chats and forum supergroups. Related: #1 and #13. [The private-DM Telegram Test Server fixture](`upstream #181736`) is a starting point for acceptance: verify removal before fixture cleanup, confirm the transcript remains, and verify zero delete calls for a root or inferred route, an ineligible sender, or unfinished work. A loopback Bot API fixture can cover refusal and ambiguous receipts without touching Telegram. This is a proposal, not a claim that the full closeout path is implemented or verified.\n\n### Do you plan to open a PR for this?\n\nMaybe, with maintainer guidance. Is a small host-owned terminal contract the right place for this, or is there a supported completion check that the Telegram adapter should reuse?\n\n\n---\nRelated mirror thread(s): #1",
+      "refs": [
+        1
+      ]
+    },
+    {
+      "slot": 3,
+      "upstream": 10687,
+      "type": "Issue",
+      "cluster": "models",
+      "role": "seed",
+      "title": "Models: fully dynamic model discovery (OpenRouter + beyond)",
+      "labels": [
+        "bug",
+        "maintainer",
+        "P2",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:needs-product-decision"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#10687` (sanitized E2E lab fixture).\n\n## Summary\nWe need **fully dynamic model discovery** for providers with fast-moving catalogs (starting with OpenRouter).\n\nToday, OpenClaw model selection is effectively **static**:\n- Available models come from Pi's built-in generated catalog (pi-ai/models.generated) plus optional `models.json` overrides.\n- `agents.defaults.models` doubles as an allowlist + alias catalog; when set, it can go stale.\n\nThis is causing user-facing failures when OpenRouter changes/introduces router aliases or new model IDs. Example seen in the wild:\n\n- OpenClaw logs: `Agent failed before reply: Unknown model: openrouter/openrouter/free`\n- OpenRouter guidance currently tells users to disable our allowlist as a workaround: `openclaw config unset agents.defaults.models`\n\nBut this error is often **not** the allowlist error. It's the runtime resolver failing because the model ID is not present in the Pi model registry.\n\n## Problem statement\nWe want OpenClaw to work well with **dynamic catalogs** (OpenRouter, model gateways, etc.) without requiring:\n- waiting for upstream pi-ai catalog regeneration\n- a manual allowlist refresh\n- users disabling safety controls\n\n## Goals\n- OpenClaw can list/select **current** provider models (esp. OpenRouter) at runtime.\n- `/model list` and other selection UX stays usable (not thousands of entries by default).\n- Maintain safety/cost controls currently provided by `agents.defaults.models`.\n- Avoid \"Unknown model\" failures for newly introduced provider model IDs when the provider supports them.\n\n## Non-goals\n- Perfect capability metadata for every model on day one.\n- Replacing the entire Pi model registry architecture.\n\n## Proposed direction (how: architecture options)\n\n### Option A — Dynamic catalog source integrated into OpenClaw (recommended)\nAdd a provider-backed catalog layer in OpenClaw that can be queried at runtime and merged into the picker.\n\nHigh level:\n1. Add a `ModelCatalogSource` abstraction in OpenClaw (static Pi catalog + dynamic sources).\n2. Implement `OpenRouterCatalogSource`:\n   - fetch `GET https://openrouter.ai/api/v1/models`\n   - cache results per agent (disk cache w/ TTL) and in-memory\n   - normalize into OpenClaw `ModelCatalogEntry` (id/name/context/modality/tool support)\n3. Merge dynamic models into:\n   - `/model list` output\n   - `openclaw models list --all`\n   - selection validation\n4. Keep `agents.defaults.models` semantics, but introduce a mode so users can allow *dynamic* sets:\n   - e.g. `agents.defaults.modelsMode: \"static\" | \"dynamic\" | \"off\"`\n   - or allow patterns like `openrouter/*` (careful: tool-only gating + cost controls)\n\n### Option B — Generate/refresh local `models.json` from dynamic scan\nExtend `openclaw models scan` to optionally write a full OpenRouter provider replacement into `models.json` (pi registry input).\n\nPros: aligns with Pi registry. Cons: heavier write path, schema constraints, large file, still needs refresh cadence.\n\n### Option C — Unknown-model fallback for configured providers\nWhen provider is configured (baseUrl/apiKey), allow execution even if model metadata isn't known, by synthesizing a minimal `Model` at runtime.\n\nPros: avoids \"Unknown model\". Cons: capability uncertainty (tool",
+      "refs": []
+    },
+    {
+      "slot": 4,
+      "upstream": 94554,
+      "type": "Issue",
+      "cluster": "models",
+      "role": "sibling",
+      "title": "[Feature]: `cloudflare-ai-gateway` is a single-model Anthropic passthrough, not a bridge to AI Gateway",
+      "labels": [
+        "enhancement",
+        "P2",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:needs-maintainer-review",
+        "clawsweeper:needs-product-decision"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#94554` (sanitized E2E lab fixture).\n\n### Summary\n\nMake the bundled `cloudflare-ai-gateway` provider an actual bridge to AI Gateway — accept model selection across the providers AIG fronts and emit the correct `author/model` wire id on the REST API — instead of a hardcoded single-model, Anthropic-only passthrough.\n\n### Problem to solve\n\nAI Gateway's value is one endpoint fronting many providers (Anthropic, OpenAI, Google, Workers AI, …) with dynamic routing, BYOK, and observability on top. The bundled provider delivers none of that. Verified against `extensions/cloudflare-ai-gateway/` at `v2026.6.8`:\n\n| Expected of an AIG bridge | What the plugin does today |\n|---|---|\n| Map OpenClaw `(provider, model)` → AIG `author/model` wire id | **No transform** — sends the model id verbatim (`catalog-provider.ts`, `models.ts` `buildCloudflareAiGatewayModelDefinition`, default `id: \"claude-sonnet-4-6\"`, bare) |\n| Know each model's upstream provider | **No upstream mapping** — model is an opaque string; nothing distinguishes Anthropic/OpenAI/Google |\n| Offer AIG's multi-provider surface | **Locked to one protocol** — `api: \"anthropic-messages\"` hardcoded (`catalog-provider.ts`) |\n| A real catalog (more than one model) | **One model in practice** — all call sites invoke `buildCloudflareAiGatewayModelDefinition()` with no args → default `claude-sonnet-4-6`; no discovery |\n| Use the REST API (Cloudflare's recommended surface) | **Defaults to the provider passthrough** — `resolveCloudflareAiGatewayBaseUrl` → `…/<gateway>/anthropic` |\n\nNet: a provider named `cloudflare-ai-gateway` is a **single-model, Anthropic-only passthrough proxy**, not a bridge. Two failures fall out:\n\n1. **Multi-provider routing is impossible out of the box.** Reaching an OpenAI/Google/Workers AI model through it requires hand-writing provider config (different `baseUrl`/`api`/`models`) that fully overrides the plugin — at which point the plugin contributes nothing.\n2. **Model awareness is lost on that workaround.** Because the plugin can't translate `(provider, model)` to AIG's `author/model`, encoding the prefix into the model id under `cloudflare-ai-gateway` (`cloudflare-ai-gateway/anthropic/claude-sonnet-4-6`) misidentifies the provider: `parseModelRef` yields `provider=\"cloudflare-ai-gateway\"`, `model=\"anthropic/claude-sonnet-4-6\"`, so `findModelInCatalog` (`src/agents/model-catalog-lookup.ts`, exact `provider`+`id` match) finds no entry and the agent loses the model's catalog metadata. The request may succeed on the wire while OpenClaw has no idea what model it's talking to.\n\n### Proposed solution\n\nGive an AIG model the catalog richness of a directly-configured provider:\n\n- Accept OpenClaw-native model selection across the providers AIG fronts (incl. Workers AI `@cf/...`), not one hardcoded model.\n- Know each model's upstream provider and emit the correct AIG `author/model` wire id on the REST API.\n- Default to the [REST API](https://developers.cloudflare.com/ai-gateway/usage/rest-api/) (Cloudflare's recommended surface; the Unified API is deprecated), with the passthrough as an option.\n- Surface per-model catalog metadata (context window, reasoning, modalities) for **pinned, single-provider** models, where the upstrea\n\n---\nRelated mirror thread(s): #3",
+      "refs": [
+        3
+      ]
+    },
+    {
+      "slot": 5,
+      "upstream": 161527,
+      "type": "Issue",
+      "cluster": "models",
+      "role": "bug",
+      "title": "[Bug]: OpenRouter requests fail with 401/403 despite a confirmed-valid API key (persists across 2026.9.4 → 2026.9.6)",
+      "labels": [
+        "bug",
+        "bug:behavior",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:needs-maintainer-review",
+        "impact:auth-provider"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#161527` (sanitized E2E lab fixture).\n\n### Bug type\n\nBehavior bug (incorrect output/state without crash)\n\n### Beta release blocker\n\nNo\n\n### Summary\n\nA valid, funded OpenRouter API key — confirmed working via direct curl against https://openrouter.ai/api/v1/chat/completions — is consistently rejected by OpenClaw with 401/403 \"authentication failed\" errors, both via the desktop app's onboarding wizard and via CLI (models auth login + models status --probe). This persists across two full version updates (2026.9.4 → 2026.9.6) and multiple freshly-generated API keys.\n\nRelated and possibly overlapping root causes:\n\n`upstream #145016` (staged route mismatch in onboarding wizard verify step)\n`upstream #145929` / \n`upstream #148557` / \n`upstream #149993` / \n`upstream #151103` (auth store \"lock may be busy\" — false lock contention from a stale-snapshot comparison bug)\n`upstream #59205` (same class of bug — valid key via curl, 401 via OpenClaw — previously seen with Ollama Cloud after an update)\n\nEnvironment\nOpenClaw version: 2026.9.4 → updated to 2026.9.6 (eb377ac) during troubleshooting, issue persists on both\nOS: macOS GoldenGate(Apple Silicon, arm64)\nNode version: v26.8.2\nInstall method: Homebrew npm global install + macOS desktop app \nProvider: OpenRouter, API key auth\nModel: anthropic/claude-sonnet-4.5 (also reproduced with openrouter/auto)\n\n### Steps to reproduce\n\nInstall OpenClaw desktop app on macOS, fresh workspace\nEnter a valid OpenRouter API key either via the app's onboarding \"Connect with an API key\" screen, or via CLI:\n   openclaw models auth login --provider openrouter --method api-key --agent main\nSet the model explicitly:\n   openclaw models set openrouter/anthropic/claude-sonnet-4.5\nProbe the connection:\n   openclaw gateway stop\n   openclaw models status --probe\n   openclaw gateway start\n\n### Expected behavior\n\nThe request should succeed (200), matching direct API behavior with the identical key and model.\n\n### Actual behavior\n\n[provider-transport-fetch] [model-fetch] response provider=openrouter api=openai-completions model=anthropic/claude-sonnet-4.5 status=403 elapsedMs=1924\n[provider-transport-fetch] [model-fetch] response provider=openrouter api=openai-completions model=anthropic/claude-sonnet-4.5 status=401 elapsedMs=99\n⚠️ openrouter/anthropic/claude-sonnet-4.5 request failed (authentication failed, HTTP 401). Re-authenticate the provider and try again.\n\nNote the inconsistent status code across immediate retries of the same request (403 then 401) — this alone suggests non-deterministic request construction rather than a stable, correct rejection.\n\n### OpenClaw version\n\n2026.9.6\n\n### Operating system\n\nGoldenGate 27.0\n\n### Install method\n\nNpm global \n\n### Model\n\nanthropic/claude-sonnet-4.5\n\n### Provider / routing chain\n\nopen claw / Openrouter\n\n### Additional provider/model setup details\n\nProof the key and model are valid (isolates this to OpenClaw)\n\nDirect curl with the exact same key used in the failing OpenClaw probe:\n\nbash\ncurl https://openrouter.ai/api/v1/chat/completions \\\n  -H \"Authorization: Bearer sk-or-v1-...-066c14f5\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\": \"anthropic/claude-sonnet-4.5\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}'\n\nResu\n\n---\nRelated mirror thread(s): #3",
+      "refs": [
+        3
+      ]
+    },
+    {
+      "slot": 6,
+      "upstream": 150733,
+      "type": "Issue",
+      "cluster": "models",
+      "role": "security-exception",
+      "title": "Control UI's Content-Security-Policy blocks config-runtime-*.js eval, causing the model/provider picker to render empty",
+      "labels": [
+        "bug",
+        "security",
+        "regression",
+        "P2",
+        "impact:security"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#150733` (sanitized E2E lab fixture).\n\n### Bug type\n\nRegression (worked before, now fails)\n\n### Beta release blocker\n\nNo\n\n### Summary\n\nControl UI's Content-Security-Policy blocks config-runtime-*.js eval, causing the model/provider picker to render empty.\n\n### Steps to reproduce\n\nOpen the Control UI in a browser, open DevTools console, click the model/provider selector arrow (bottom right of the chat composer), and observe the Content-Security-Policy error in console alongside an empty or incomplete Provider panel.\n\n### Expected behavior\n\nNOT_ENOUGH_INFO\n\n### Actual behavior\n\nIn one browser, the Provider panel renders completely empty, with the console showing:\n\nContent-Security-Policy: The page's settings blocked a JavaScript eval (script-src) from being executed because it violates the following directive: \"script-src 'self' 'sha256-xlWU9W5DLkdwhgKfV5ywIgqPfePNDkqtaKOBVD1gkB4=' 'sha256-YE++0xiPw+vXrIb7PDq83l6z34Hi3wFFCJVdIBVD5zU='\" (Missing 'unsafe-eval')\n\npointing to config-runtime-C9ddPyId.js:14:2472.\n\nIn a second, unrelated browser engine (Zen Browser 1.22.2b / Firefox 156.0), the identical console error appears (same script filename, line number, and SHA-256 hashes), but the Provider panel instead renders partially, showing only 2 of the 7 models configured in agents.defaults.models.\n\n### OpenClaw version\n\n2026.7.1-2 (commit 0790d9f)\n\n### Operating system\n\nLinux (nullpi, Raspberry Pi, aarch64) — gateway host. Reproduced from client browsers on macOS.\n\n### Install method\n\nnpm global install (npm install -g openclaw)\n\n### Model\n\ndependent; it occurs in the Control UI's rendering layer regardless of which model is active.\n\n### Provider / routing chain\n\nBrowser (Control UI, WebSocket + HTTP) → OpenClaw Gateway on nullpi (localhost:18789) → agent runtime → ollama/qwen3.6:35b-a3b served by Ollama on chazpc (192.168.1.117:11434)  This bug itself occurs entirely within the browser-to-Gateway leg, the CSP header served by the Gateway blocking the Control UI's own JavaScript bundle, and does not touch the model routing or provider chain beyond that point.\n\n### Additional provider/model setup details\n\nWe confirmed this is not a config problem on our end, agents.defaults.models correctly lists all 7 aliased models, and openclaw config get agents.defaults.model correctly returns the right primary/fallback chain. The picker's incomplete/empty rendering appears purely tied to the blocked script execution, not the underlying config data.\n\nChecked the official Control UI security-model docs and changelogs between 2026.7.1-2 and the current 9.4 release, found no mention of this script-src/eval mismatch being addressed, so posting against the version I can currently reproduce it on.\n\nHappy to provide the full config-runtime-*.js file or further reproduction detail if useful, didn't want to paste a large minified bundle inline without knowing if that's helpful.\n\n### Logs\n\n```shell\nServer-side CSP header (queried directly from the gateway):\n\n$ curl -sI http://localhost:18789/ | grep -i content-security-policy\nContent-Security-Policy: default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; im\n\n---\nRelated mirror thread(s): #3",
+      "refs": [
+        3
+      ]
+    },
+    {
+      "slot": 7,
+      "upstream": 12008,
+      "type": "Issue",
+      "cluster": "gemini",
+      "role": "seed",
+      "title": "[Feature] Allow configuring Gemini safety settings in OpenClaw",
+      "labels": [
+        "enhancement",
+        "P2",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:needs-maintainer-review",
+        "clawsweeper:needs-product-decision"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#12008` (sanitized E2E lab fixture).\n\n## Summary:\nWhen using Gemini-based providers/models, OpenClaw doesn’t expose Gemini “Safety Settings” (harassment, hate, sexually explicit, dangerous content). I’d like to adjust these thresholds per provider/model to reduce unnecessary blocked/empty responses.\n\n## Proposed solution:\n- Add optional config fields for Gemini safety settings at provider and/or model level.\n- Map them to Gemini API safety settings in the request.\n\n## Example (pseudo):\nproviders:\n  google_gemini:\n    safety:\n      harassment: block_few\n      hate: block_few\n      sexually_explicit: block_few\n      dangerous_content: block_few\n\n## Additional context:\nGemini UI has “Run safety settings” sliders; having equivalent options in OpenClaw config would be great!\n\n<img width=\"893\" height=\"697\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/bfe70486-5baf-435b-96fe-7453af6a67b6\" />",
+      "refs": []
+    },
+    {
+      "slot": 8,
+      "upstream": 10659,
+      "type": "Issue",
+      "cluster": "secrets",
+      "role": "seed",
+      "title": "Feature Request: Masked Secrets - Prevent Agent from Accessing Raw API Keys",
+      "labels": [
+        "enhancement",
+        "P1",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:needs-product-decision",
+        "clawsweeper:source-repro"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#10659` (sanitized E2E lab fixture).\n\n## Summary\n\nAdd a \"masked secrets\" system that allows agents to **use** API keys without being able to **see** them. This prevents accidental leaks and protects against prompt injection attacks designed to extract credentials.\n\n## Problem\n\nCurrently, secrets stored in `~/.openclaw/.env` are fully accessible to agents:\n\n1. Agent can run `cat ~/.openclaw/.env` and read plaintext keys\n2. Agent can run `echo $API_KEY` to print environment variables\n3. Secrets can appear in command outputs and chat history\n4. Prompt injection attacks could trick an agent into revealing secrets\n\n## Proposed Solution\n\n**1. Secret Reference Syntax**\n\n```bash\ncurl -H \"Authorization: Bearer {{secret:MY_API_KEY}}\" https://api.example.com\n```\n\n**2. Runtime Substitution** — Gateway substitutes the real value before execution\n\n**3. Output Redaction** — Any leaked secret replaced with `[REDACTED]`\n\n**4. Blocked Commands** — Prevent `echo $VAR`, `env`, `cat .env`\n\n**5. Config:**\n\n```yaml\nsecrets:\n  mask:\n    - MY_API_KEY\n    - ANOTHER_SECRET\n```\n\n## Willingness to Contribute\n\nHappy to implement this if the approach looks good!\n\nThis proposal was developed with AI assistance (Claude/OpenClaw).",
+      "refs": []
+    },
+    {
+      "slot": 9,
+      "upstream": 158780,
+      "type": "Issue",
+      "cluster": "secrets",
+      "role": "bug",
+      "title": "`secrets list` returns most `kind: env` values in full — the redaction looks prefix-based, not kind-based",
+      "labels": [
+        "P2",
+        "clawsweeper:no-new-fix-pr",
+        "clawsweeper:needs-product-decision",
+        "clawsweeper:needs-security-review",
+        "clawsweeper:source-repro"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#158780` (sanitized E2E lab fixture).\n\n## Summary\n\nThe secret store has two access modes, and the docs are explicit that `kind: env` is admin-readable (\"values remain visible to administrators in the Control UI and can be returned by `store list` and `store get`\"). Plaintext for `env` is therefore by design.\n\nWhat does not look by design is the **inconsistency**: some `env` values render masked and most render in full. The masking appears to be driven by whether the value carries a recognisable token prefix, so it reads as a redaction guarantee that is not actually there.\n\n## Evidence\n\nMeasured on a live store (OpenClaw 2026.9.5, `ec9c1a1`, Linux container), comparing **stored value length** against **displayed width** so this cannot be a rendering artefact:\n\n| entry | stored length | rendered |\n|---|---|---|\n| `GITHUB_API` (`ghp_...`) | 40 | masked |\n| `GOOGLE_REFRESH_TOKEN` (`1//...`) | 103 | masked |\n| `ONEMAP_API` (JWT `eyJ...`) | 572 | masked |\n| `TELEGRAM_BOT_TOKEN` (`<digits>:...`) | 46 | masked |\n| `BINANCE_SECRET` (hex) | 64 | **full** |\n| `OPEN_THREAT_EXCHANGE_KEY` | 64 | **full** |\n| `LEAKCHECK_API` | 40 | **full** |\n| `SHODAN_API`, `PORTSWIGGER_PASS`, `UOS_API_KEY`, `TUYA_ACCESS_SECRET` | 32 | **full** |\n| `QNAP_PASS` | 15 | **full** |\n| `CLAW_BACKUP_PASSWORD` | 10 | **full** |\n| `SINGAPOREPOOLS_PASSWORD` | 9 | **full** |\n\n28 of 32 `env` values were readable in full. Every masked entry carried a well-known token prefix; every entry without one — including 64-character hex secrets and short human passwords — rendered in full.\n\n## Second observation: the value survives soft delete\n\nRows with `deleted_at_ms` set retain their `value` intact (34 of 87 rows in this store, including a 63-character private key). `store list` does not surface them, so a \"deleted\" secret still sits in the database file.\n\n## Why it matters\n\n`kind: env` being agent-readable is intentional and understood. But the administrative list surface is a second exposure path — screen shares, support sessions, pasted output, CI logs — and the partial masking implies a guarantee that lapses for exactly the credentials least likely to have a recognisable prefix.\n\n## Suggestions\n\n1. Mask by default on every `list`/`get` surface regardless of kind, with reveal gated behind an explicit flag for `env` (mirroring how `secret` is write-only).\n2. If prefix-driven masking is deliberate, state the rule in the docs so operators do not infer protection from it.\n3. Consider an explicit per-entry `sensitive` flag, or length/entropy heuristics, so a 64-hex key is not treated as less sensitive than a `ghp_` token.\n4. Document (or change) the soft-delete value retention.\n\n## Local mitigation already applied\n\n15 entries were moved from `env` to `secret` with exact `--allow-host` bindings, taking plaintext-`env` exposure from 32 to 17. Not all are movable — HMAC/OAuth/decrypt consumers must stay `env`, as must non-HTTP channels (sshpass, browser) — which is why a product-level fix is worth raising rather than only working around.\n\n\n---\nRelated mirror thread(s): #8",
+      "refs": [
+        8
+      ]
+    },
+    {
+      "slot": 10,
+      "type": "Issue",
+      "cluster": "standalone",
+      "role": "already-fixed",
+      "title": "[Bug]: secrets redaction misses exact-value env vars when key starts with CUSTOM_",
+      "labels": [
+        "bug",
+        "P2"
+      ],
+      "body": "### Summary\nWhen an environment secret has a custom name like `CUSTOM_API_TOKEN`, `redactResolvedValues()` previously only redacted keys matching `API_KEY` or `SECRET` prefixes instead of matching registered secret values.\n\n### Expected behavior\n`redactResolvedValues()` should redact any registered exact secret value regardless of the environment variable name prefix.\n\n### Verification hint\nRun `node --test test/secrets-redact.test.mjs` on `main` to check if this bug still reproduces.",
+      "refs": []
+    },
+    {
+      "slot": 11,
+      "type": "Issue",
+      "cluster": "telegram",
+      "role": "duplicate",
+      "title": "[Feature]: Allow deleting and closing Telegram forum topics from message actions",
+      "labels": [
+        "enhancement",
+        "P2"
+      ],
+      "body": "### Summary\nWe need message tool actions to create, close, reopen, and delete Telegram forum topics directly from OpenClaw agent runs.\n\nLooks closely related to #1 — filing here in case topic deletion needs separate tracking.",
+      "refs": [
+        1
+      ]
+    },
+    {
+      "slot": 12,
+      "type": "Issue",
+      "cluster": "standalone",
+      "role": "split-scope",
+      "title": "[Feature]: Unified provider catalog refresh, CLI search filters, and Control UI model grouping",
+      "labels": [
+        "enhancement",
+        "P2"
+      ],
+      "body": "### Summary\n1. Refresh OpenRouter/provider model catalogs dynamically at runtime without restarting the gateway.\n2. Add `--provider` and `--local` filter flags to `openclaw models list` CLI.\n3. Redesign the Control UI model table with multi-column sorting and latency badges.\n\nNote: Part (1) overlaps #3, while parts (2) and (3) are independent CLI/UI scope that can be split into a focused follow-up issue.",
+      "refs": []
+    },
+    {
+      "slot": 13,
+      "upstream": 178332,
+      "type": "PR",
+      "cluster": "telegram",
+      "role": "pr-partial",
+      "title": "feat(telegram): topic-delete message action for forum topics",
+      "labels": [
+        "docs",
+        "channel: telegram",
+        "agents",
+        "P2",
+        "merge-risk: 🚨 compatibility"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#178332` (sanitized E2E lab fixture).\n\n## What Problem This Solves\n\nAgents can create and rename Telegram forum topics (`topic-create`, `topic-edit`) but cannot delete one, so stale topics have to be removed by hand in the Telegram client.\n\n## User Impact\n\nUser impact: agents and automations can delete a Telegram forum topic with `message(action=\"topic-delete\", target=<chat id>, threadId=<topic id>)`. Telegram removes the topic **and all of its messages**. The General topic (thread 1) is refused before any API call. No new config key and no config-surface growth: the action needs both existing gates, `channels.telegram.actions.editForumTopic` and `deleteMessage` (both default on, per account); turning either off hides and refuses `topic-delete`. Conflicting destination fields (`target`/`to` vs `chatId`/`channelId`, or a `:topic:N` suffix that differs from `threadId`) are rejected before any Telegram request, so deletion only runs against the destination the shared cross-context policy admitted. The bot needs the `can_delete_messages` admin right.\n\n## Why This Change Was Made\n\n`topic-delete` follows the `topic-edit` wiring exactly: action name map, guarded cross-context action fact, message-tool schema, Telegram channel-actions discovery, action runtime, and a new `deleteForumTopicTelegram` in `send-forum-topics.ts` that calls Bot API `deleteForumTopic`. The create/edit/delete branch moved out of `action-runtime.ts` into `action-runtime-forum-topics.ts` because the line-cap ratchet rejects growth in that file (785 -> 803); that move is mechanical and is the only reason for the new file.\n\nI did not open a feature issue first (CONTRIBUTING asks for one for new features); happy to file one if you prefer.\n\n## Evidence\n\n- `pnpm test` on the touched Telegram files plus the runtime-api guardrail and message-action-routing tests: 5 Vitest shards pass (new cases: end-to-end `topic-delete` through the registered action in `outbound-adapter.telegram-http.test.ts`, including General-topic refusal, conflicting chat/topic rejection, and the `deleteMessage=false` gate, all asserting no extra Telegram request; host-authority retention case in `action-runtime.test.ts`).\n- `pnpm tsgo:extensions` passes; `pnpm config:docs:check`, `check:bundled-channel-config-metadata`, `check:base-config-schema`, `lint:docs`, `check:line-cap-ratchet` pass; pre-commit hooks pass.\n- `pnpm tsgo:core` reports 25 `HTMLElement`/`window`/`--jsx` errors, all in `ui/` and `src/plugin-sdk/control-ui*.ts`, none in touched files; I did not compare against a clean `main` run.\n- Not tested against the live Telegram API.\n\n\n- Follow-up `1b3b06b4` (review fixes): scoped Vitest on `outbound-adapter.telegram-http`, `action-runtime`, `send.telegram-http`, `channel-actions.contract` (122 tests pass), Telegram extension `tsgo` passes, oxlint/oxfmt/`lint:docs` clean.\n\n\n---\nRelated mirror thread(s): #1",
+      "refs": [
+        1
+      ],
+      "branch": "pr/telegram-topic-delete",
+      "behindMain": false,
+      "patch": {
+        "files": {
+          "src/telegram/topics.mjs": "// Telegram forum topic lifecycle helpers (partial: delete only)\nexport function listTopics(){ return [] }\nexport function createTopic(name){ return { ok: true, name } }\nexport function deleteTopic(topicId){ if(!topicId) throw new Error('topicId required'); return { ok: true, deleted: topicId } }\n",
+          "test/telegram-delete.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { deleteTopic } from '../src/telegram/topics.mjs'\ntest('deleteTopic deletes topic by id', () => { assert.deepEqual(deleteTopic(42), { ok: true, deleted: 42 }) })\n"
+        }
+      }
+    },
+    {
+      "slot": 14,
+      "upstream": 226017,
+      "type": "PR",
+      "cluster": "telegram",
+      "role": "pr-overlap",
+      "title": "fix(telegram): preserve topic names and route thread replies to the selected topic",
+      "labels": [
+        "docs",
+        "channel: telegram",
+        "gateway",
+        "cli",
+        "scripts"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#226017` (sanitized E2E lab fixture).\n\nFixes `upstream #206875`\n\n## What Problem This Solves\n\nA Telegram DM could get a new title after a session restart, even when the user had named the topic or labeled the session. The bot treated a first turn as permission to rename it. A topic created by one bot could also be missing from that account’s next lookup. On a first turn Telegram sometimes quotes a creation message whose ID differs from the topic ID. That could leave a topic unnamed. A delayed creation message could also undo an icon edit.\n\nThe CLI gave operators no consistent way to find a configured Telegram topic, address a thread reply, or tell which actions the selected account could use.\n\n## User Impact\n\nOpenClaw respects explicit labels and later title and icon changes. A topic created by a bot is available in the same account scope the next turn uses. Use `openclaw message thread create`, `edit` and `reply` with Telegram. A reply needs the full topic address, such as `-1001:topic:23`. A missing topic ID stops the reply before delivery. If the remote edit succeeds and local storage fails, the operator gets a warning. After checking the current name in Telegram, the operator can repeat the same edit to refresh local state.\n\nUse `openclaw directory groups list --channel telegram --query=topics:-1001` to find configured group topics. Use `directory peers list` with a positive chat ID for private topics. This lookup covers explicit configuration. Telegram’s Bot API has no complete historical topic list. The group lookup uses `getChat` to distinguish forums from channel inboxes.\n\nUse `openclaw message emoji list --channel telegram --channel-id=-1001 --topic-icons --json` and copy `payload.topicIcons[].identifier` into `--icon-custom-emoji-id`. On this branch the text summary shows the count. The follow-up for forum controls includes the CLI formatter change to show each ID alongside its icon.\n\n## Why This Change Was Made\n\nTelegram owns the difference between forum, private and channel inbox addresses. It also sees the creation message, the edit response and the service updates that can arrive in a different order. For a private creation quote the bot checks the chat and uses Telegram’s thread ID when supplied. Keeping those facts together lets a late creation fill in a missing title without restoring an old icon. The agent and CLI share the account’s enabled actions through the channel adapter. A plugin has to declare when its normal send supports thread replies.\n\nRelated work from `@vinny4820` in [the first-message fix](`upstream #222608`) covers titles on first contact. Please land that change first. This change also handles later edits, saved title ownership and changes of account.\n\n### Review requested\n\nPlease review the optional `actions.threadActions` mapping and the private title lifetime. Switching bots saves the outgoing name, its origin or a cleared marker on the same session record. Returning to that conversation restores its own state. A session reset keeps that information. Removing the record removes it. With no separate time limit or cap, storage grows with the number of distinct private conversations that share a session.\n\nThis needs SDK and security owner approva\n\n---\nRelated mirror thread(s): #1",
+      "refs": [
+        1
+      ],
+      "branch": "pr/telegram-preserve-names",
+      "behindMain": false,
+      "patch": {
+        "files": {
+          "src/telegram/topics.mjs": "// Telegram forum topic helpers (adds topic name preservation)\nexport function listTopics(){ return [] }\nexport function createTopic(name){ return { ok: true, name: String(name || '').trim() } }\nexport function routeTopicReply(topicId, name){ return { topicId, preservedName: name || null } }\n",
+          "test/telegram-names.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { routeTopicReply } from '../src/telegram/topics.mjs'\ntest('routeTopicReply preserves topic name', () => { assert.equal(routeTopicReply(7, 'Ops').preservedName, 'Ops') })\n"
+        }
+      }
+    },
+    {
+      "slot": 15,
+      "upstream": 226147,
+      "type": "PR",
+      "cluster": "telegram",
+      "role": "pr-overlap",
+      "title": "feat(telegram): close and reopen topics and control General visibility",
+      "labels": [
+        "docs",
+        "channel: telegram",
+        "gateway",
+        "cli",
+        "commands"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#226147` (sanitized E2E lab fixture).\n\n## What Problem This Solves\n\nOpenClaw can create and edit topics but cannot close a finished discussion or reopen it. Telegram uses separate methods for General. A generic send path can also supply an implicit thread where the operator selected a different one.\n\n## User Impact\n\nSet `channels.telegram.actions.manageForumTopics` to `true` or enable the setting for one account. Run `openclaw message thread close --channel telegram --account work --target=-1001:topic:77`. Use `reopen` to resume replies. For General, use topic ID `1`. Only General supports `hide` and `unhide`.\n\nThe setting defaults to off. The bot needs [Telegram topic permissions](https://core.telegram.org/bots/api#closeforumtopic). Delegated commands can change the current account and topic only. Private bot chats and channel inboxes are outside these controls. Deletion stays separate.\n\n`openclaw message emoji list --channel telegram --channel-id=-1001 --topic-icons` prints each full ID next to the icon when it has a name. Copy that ID into `--icon-custom-emoji-id` on create or edit. Scripts can read `payload.topicIcons[].identifier` with `--json`.\n\n## Why This Change Was Made\n\nThe channel knows which Telegram method matches the chat and topic. It checks the action switch and the requester's conversation, rejects conflicting addresses and records state after Telegram confirms the change. Service updates and successful requests use the same state transitions.\n\nOpenClaw now keeps the target rules with each message action. An explicit thread control cannot inherit a thread from context. The CLI and channel capability report use the same operation map. Each channel still decides how to parse its own destination.\n\nThe account bound to the requested recipient resolves a directory name. For example, a Discord channel name may be visible to the shared bot and the thread may use a different one. A directory name can also point to the current chat. OpenClaw uses the resolved chat to decide whether to inherit its topic before choosing a bound bot. A blank thread ID allows inheritance. Setting `topLevel` or passing `threadId: null` keeps the message in the parent when no explicit topic was supplied.\n\nThe account also sets the response prefix and file size limit. When a URL and buffer arrive together, the channel chooses where to send using the URL. This keeps local LINE sends on the bound account. A buffered send through the Gateway uses the selected bot’s directory and file size limit.\n\nA scheduled send can use a numeric destination locally even when the parent bot cannot post. The bound topic bot must still be allowed to post. A name that needs a directory or plugin lookup requires permission for that lookup before it can read the account’s data.\n\n## Evidence\n\nTested `3c6a2b33d87af5ac27e3d0ca6e0963e59a52841a` against `37a6b281060ea28423d6bab675d0f0690bffde2d`.\n\nBuilt on [the parent change](#14).\n\n- I reproduced 3 failing cases with the regression tests against the preceding implementation. All 830 tests across 32 files passed with the change. I checked formatting, targeted lint, core types, the SDK surface and the build.\n- The loopback Bot API recorded 21 calls in the expected order, nine\n\n---\nRelated mirror thread(s): #1, #2",
+      "refs": [
+        1,
+        2
+      ],
+      "branch": "pr/telegram-close-reopen",
+      "behindMain": false,
+      "patch": {
+        "files": {
+          "src/telegram/topics.mjs": "// Telegram forum topic helpers (adds close/reopen + General visibility)\nexport function listTopics(){ return [] }\nexport function createTopic(name){ return { ok: true, name } }\nexport function closeTopic(topicId){ return { ok: true, topicId, closed: true } }\nexport function reopenTopic(topicId){ return { ok: true, topicId, closed: false } }\nexport function setGeneralVisibility(visible){ return { ok: true, visible: Boolean(visible) } }\n",
+          "test/telegram-close-reopen.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { closeTopic, reopenTopic } from '../src/telegram/topics.mjs'\ntest('close and reopen topic', () => { assert.equal(closeTopic(9).closed, true); assert.equal(reopenTopic(9).closed, false) })\n"
+        }
+      }
+    },
+    {
+      "slot": 16,
+      "upstream": 226830,
+      "type": "PR",
+      "cluster": "telegram",
+      "role": "pr-security",
+      "title": "feat(telegram): protect permanent topic deletion with exact administrator confirmation",
+      "labels": [
+        "docs",
+        "channel: telegram",
+        "gateway",
+        "cli",
+        "commands"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#226830` (sanitized E2E lab fixture).\n\n## What Problem This Solves\n\nOperators could close a Telegram topic from OpenClaw, but [deleting it and its messages](https://core.telegram.org/bots/api#deleteforumtopic) required leaving the CLI. A lost response could also cause a topic creation to run twice.\n\n## User Impact\n\nDeletion starts disabled. A direct Gateway administrator must enable `actions.deleteForumTopic`, select an account by ID and supply a numeric topic address. The command cannot delete General or a channel inbox. In a forum the bot needs permission to delete messages. The operation stays out of the model’s tools.\n\nStart with `openclaw message thread delete --channel telegram --account work --target=-1001:topic:23`. The Gateway reports the confirmation to use. Verify the account and destination before repeating the command with that value. A private chat confirmation includes the bot ID. A custom Bot API endpoint adds an identifier that keeps its URL private. A confirmation copied from a different endpoint fails before delivery.\n\nAll accounts on the same Bot API endpoint stop listing and routing to a deleted forum topic. The deleting account owns local cleanup. A private deletion also belongs to the bot and account. A renewed token keeps that identity. A different bot or API path gets its own record. Old bindings and metadata that cannot be attributed safely stay on disk. The response tells the operator when to check a retained binding.\n\n**Merge hold for upgrade policy.** Even with deletion disabled, a private binding written without the original bot and Bot API endpoint stays inactive after upgrade. The released version cannot prove which bot owned that topic. Operators who rely on those routes should wait to upgrade until they can restore the same target.\n\nCheck the bot, endpoint and numeric topic in Telegram. In the integration that created the binding, use `getSessionBindingService().bind` with the original account, numeric conversation ID, original target session key and `placement: \"current\"`. Use `targetKind: \"session\"` for a regular or ACP session, or `\"subagent\"` for a manually bound subagent. Starting another ACP session creates a new target. There is no built-in command to recover the old target. This transition needs an owner decision before merge.\n\nThe binding manager warns on startup about username-only forum bindings. Rebind those topics with the numeric forum ID. Explicit sends still accept usernames. A damaged deletion record blocks its own binding and leaves verified bindings available. Repair the record and restart the account to restore that binding.\n\n## Why This Change Was Made\n\nThe executing Gateway knows the bot and API root. It checks the confirmation against both before the plugin calls Telegram. A first deletion requires an assigned agent so OpenClaw can identify the cache entries to clean up. A saved receipt already identifies those entries, so cleanup can finish after the topic’s agent assignment has gone away. If Telegram confirms deletion and OpenClaw cannot save the receipt, everyone waiting for that deletion gets the same warning. **Do not repeat the delete command.** Check local storage and remove the stale address. If Telegram’s response n\n\n---\nRelated mirror thread(s): #1, #13",
+      "refs": [
+        1,
+        13
+      ],
+      "branch": "pr/telegram-admin-delete-confirm",
+      "behindMain": true,
+      "patch": {
+        "files": {
+          "src/telegram/topics.mjs": "// Security-hardened permanent topic deletion requiring exact admin confirmation token\nexport function listTopics(){ return [] }\nexport function createTopic(name){ return { ok: true, name } }\nexport function deleteTopicConfirmed(topicId, confirmToken){\n  if(confirmToken !== 'DELETE:' + topicId) throw new Error('Exact administrator confirmation required')\n  return { ok: true, deleted: topicId, confirmed: true }\n}\n",
+          "test/telegram-admin-delete.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { deleteTopicConfirmed } from '../src/telegram/topics.mjs'\ntest('rejects delete without exact confirmation', () => { assert.throws(() => deleteTopicConfirmed(5, 'yes')) })\n"
+        }
+      }
+    },
+    {
+      "slot": 17,
+      "upstream": 215048,
+      "type": "PR",
+      "cluster": "models",
+      "role": "pr-proxy",
+      "title": "fix(provider-catalog): route live model discovery through the configured proxy",
+      "labels": [
+        "proof: sufficient",
+        "P2",
+        "merge-risk: 🚨 compatibility",
+        "impact:other"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#215048` (sanitized E2E lab fixture).\n\n## What Problem This Solves\n\nLive model discovery ignores `models.providers.<id>.request.proxy`. A provider configured like the report's Groq example routes chat traffic through the proxy, but `models list --refresh` (any live catalog acquisition) fetched `<baseUrl>/models` directly. On a network where only the proxy has egress, the catalog came back empty and the model surfaced as `Unknown model: groq/openai/gpt-oss-20b` even though chat worked once the model was configured explicitly.\n\nTwo gaps caused this:\n\n- `prepareOpenAICompatibleLiveModelDiscovery` never built a dispatcher policy for `fetchWithSsrFGuard`, so even a provider config that carried the proxy had no way to use it.\n- Both live discovery cache keys (the strict acquisition key and the default model-rows key) identified entries by endpoint and auth only, so a route change could be served rows acquired on the previous route until the TTL expired.\n\n## User Impact\n\nA configured provider proxy now applies to catalog discovery exactly as it already applies to inference: the explicit or env proxy from `models.providers.<id>.request.proxy` is used for the `/models` request, and `request.allowPrivateNetwork` is honored so a LAN proxy host can be resolved. Providers without `request` overrides keep the previous behavior — no dispatcher is built and the SSRF policy passed to the guard is unchanged. Cache entries also separate routes, so switching the proxy takes effect immediately instead of after the catalog TTL.\n\n## Why This Change Was Made\n\n- `prepareOpenAICompatibleLiveModelDiscovery` resolves the policy through the existing owner — `resolveProviderRequestPolicyConfig` plus `buildProviderRequestDispatcherPolicy`, the same pair `provider-transport-fetch.ts` uses for inference — and forwards `dispatcherPolicy` and `allowPrivateNetwork` into the shared acquisition parameters.\n- `fetchLiveProviderModelCatalogPage` passes the dispatcher to `fetchWithSsrFGuard` and merges `allowPrivateNetwork` into the SSRF policy it already builds. The guard uses the caller policy when it resolves the proxy hostname, so the LAN proxy becomes reachable without changing any global SSRF default.\n- `liveModelCatalogTransportCacheKeyParts` contributes the effective dispatcher policy and the `allowPrivateNetwork` flag to both cache keys (`getCachedLiveProviderModelRows` and the strict acquisition key), so cached rows cannot cross routes.\n\nScope notes: `request.headers` and `request.auth` are still not applied to discovery (unchanged); the shared upstream feed (`getCachedUpstreamProviderCatalog`) keeps its own guarded fetch.\n\n## Evidence\n\n### Product flow on main vs this PR (Linux, offline containers)\n\nAn independent live run ([comment](#17)) built main `d202008597e` and main + `c46dc3bd22`, ran a real Gateway with the shipped Groq plugin against an offline stand-in, and logged every proxy CONNECT. The stand-in answers direct requests with 403 in proxy-only mode, like the reporter's direct route:\n\n| Case | Build | Discovery (`/models`) | `models list` | Chat |\n|---|---|---|---|---|\n| explicit proxy (report config) | main | **direct**, 403, 0 CONNECT | `auth-rejected` | via proxy, ok |\n| | PR | **via proxy**, 2 CO\n\n---\nRelated mirror thread(s): #3, #5",
+      "refs": [
+        3,
+        5
+      ],
+      "branch": "pr/model-discovery-proxy",
+      "behindMain": false,
+      "patch": {
+        "files": {
+          "src/models/catalog.mjs": "// Provider catalog discovery with proxy routing\nexport function resolveCatalogEndpoint(baseUrl, proxyUrl){\n  return { url: baseUrl.replace(/\\/+$/, '') + '/models', proxy: proxyUrl || null }\n}\n",
+          "test/models-proxy.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { resolveCatalogEndpoint } from '../src/models/catalog.mjs'\ntest('routes discovery through configured proxy', () => { assert.equal(resolveCatalogEndpoint('https://openrouter.ai/api/v1', 'http://proxy:8080').proxy, 'http://proxy:8080') })\n"
+        }
+      }
+    },
+    {
+      "slot": 18,
+      "upstream": 206998,
+      "type": "PR",
+      "cluster": "models",
+      "role": "pr-offtopic",
+      "title": "fix(telegram): gate reasoning-in-content models",
+      "labels": [
+        "docs",
+        "channel: telegram",
+        "gateway",
+        "scripts",
+        "P2"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#206998` (sanitized E2E lab fixture).\n\n## What Problem This Solves\n\nSome OpenAI-compatible endpoints put the model's reasoning into the ordinary content stream instead of a separate reasoning field. A typical case is a local fallback endpoint whose chat template opens the think block and whose server has no reasoning parser. On Telegram that reasoning showed up as the answer: in the incident that started this, about 21K characters of thinking became visible messages. Two gaps caused it:\n\n1. Telegram had no way to know an endpoint behaves like this, so the answer preview and block delivery streamed reasoning as if it were the reply.\n2. A silent final looked like it could leave retained draft pages behind. Through the Gateway on current main it does not (see the 2026-12-05 update under Evidence), so this PR no longer changes draft cleanup.\n\n## User Impact\n\n- Operators can mark a model row with `compat.emitsReasoningInContent: true`. The setting is absent by default, so nothing changes for anyone who doesn't set it.\n- For a flagged model, Telegram shows no answer preview and sends no answer block text (a block's attachment still goes out, without the model's text as its caption); the final reply is the only answer message. A silent final from a flagged model leaves nothing in the chat and the status reaction finishes as done.\n- After a failover the newest model selection decides, so the fallback model's own setting decides what Telegram shows.\n- Upgrade: existing configs load unchanged and the CLI can set the new key. Rollback cost: 2026.11.10 rejects a config carrying `compat.emitsReasoningInContent` as an unrecognized key until its own `openclaw doctor --fix` removes it. That doctor run keeps the other compat settings.\n\nNot covered: a flagged endpoint whose answer is reasoning, then `</think>`, then nothing still shows that reasoning. Core's stream renderer keeps the text before a bare close when nothing follows it and drops the tag, so Telegram receives plain text. The fix belongs in core's visible-text rendering and needs a maintainer call (details under Evidence).\n\n## Why This Change Was Made\n\nOnly a per-model setting can tell the channel which endpoint streams its reasoning as content; nothing in the text reliably separates untagged reasoning from an answer. The setting is a model compat flag (`zod-schema.model-compat.ts`, `model-catalog-core` types and normalization) and Telegram reads it through the plugin SDK. `model-reasoning-compat.ts` uses `resolveMergedModelProviderConfig` and `findConfiguredProviderModel` from `openclaw/plugin-sdk/provider-catalog-shared`, so row matching (exact id, case-insensitive id, self-provider-prefixed row) is the host's own resolver. The flag is resolved in `onModelSelected` for each selection, never from session state.\n\nWith the flag on:\n- The answer-lane preview skips content deltas.\n- A text-only answer block is reported not visible and nothing is held, so core still delivers the final. A silent final then leaves no standalone block message behind. A block that carries an attachment keeps the attachment and drops the model's text, so the text cannot become the caption; a group-thread heading stays as the caption. Buttons, questions, errors, c\n\n---\nRelated mirror thread(s): #3",
+      "refs": [
+        3
+      ],
+      "branch": "pr/telegram-gate-reasoning",
+      "behindMain": false,
+      "patch": {
+        "files": {
+          "src/telegram/reasoning-gate.mjs": "// Gate reasoning-in-content blocks for Telegram outbound replies\nexport function stripReasoningBlocks(text){ return String(text || '').replace(/<think>[\\s\\S]*?<\\/think>/g, '').trim() }\n",
+          "test/telegram-reasoning.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { stripReasoningBlocks } from '../src/telegram/reasoning-gate.mjs'\ntest('strips think blocks', () => { assert.equal(stripReasoningBlocks('<think>abc</think>Hello'), 'Hello') })\n"
+        }
+      }
+    },
+    {
+      "slot": 19,
+      "upstream": 210604,
+      "type": "PR",
+      "cluster": "gemini",
+      "role": "pr-partial",
+      "title": "fix: test model access with a compatible model for each credential",
+      "labels": [],
+      "body": "Mirrored from `openclaw/openclaw#210604` (sanitized E2E lab fixture).\n\n## What Problem This Solves\n\nTest access can label a working Google AI Ultra subscription “Authentication failed” by trying a model that only accepts a Gemini API key. In a mixed setup, both accounts were checked against the same provider-wide choice.\n\n## User Impact\n\nEach credential is tested with a model it can use. If the check cannot select a compatible model, it says so without calling inference. If no inventory is available, it suggests refreshing the list or configuring a model. A genuine authentication rejection still fails the check. No login reset, migration, or settings change is needed.\n\n## Why This Change Was Made\n\nKeep profile pins and inference execution unchanged, and move the model decision to the credential target. The selector checks configured candidates and catalog rows against provider-owned routing, exact-account listings, credential mode, and the selected endpoint’s chat capability and lifecycle. It does not switch a pinned subscription to a billable key. A pinned check does not use another account for live discovery.\n\n## Evidence\n\nFour dispatch regressions failed on the unmodified base. Synthetic Google tests cover plan-only, key-only, mixed profiles, no compatible model, exact-account listings, and genuine auth rejection. Additional checks exercise OpenAI models with multiple physical routes, no inventory, and successful and failed catalog listing. Core and command-test typechecking, scoped lint, and the line-cap gate passed. Independent read-only review identified physical-route and cold-inventory issues; both were repaired and the reviewer reported no remaining finding in scope. No production credentials or services were used.\n\nReported and reproduced by `@hannesrudolph`.\n\n## Work sessions\n\nLinked for team reference; these sessions aren’t public.\n\n- [Discussion, implementation and verification](`[internal-session-link-redacted]`)\n\n## Worked on by\n\n- `@hannesrudolph`\n\n<!-- openclaw-publication:4f0cddc6-274a-4586-b0eb-694c8afeacf4 -->\n\n---\nRelated mirror thread(s): #7",
+      "refs": [
+        7
+      ],
+      "branch": "pr/gemini-compatible-model-check",
+      "behindMain": false,
+      "patch": {
+        "files": {
+          "src/models/gemini-probe.mjs": "// Probe Gemini credentials with a compatible model id\nexport function pickProbeModel(provider){ return provider === 'google' ? 'gemini-2.5-flash' : 'default' }\n",
+          "test/gemini-probe.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { pickProbeModel } from '../src/models/gemini-probe.mjs'\ntest('picks gemini-2.5-flash for google', () => { assert.equal(pickProbeModel('google'), 'gemini-2.5-flash') })\n"
+        }
+      }
+    },
+    {
+      "slot": 20,
+      "upstream": 178361,
+      "type": "PR",
+      "cluster": "secrets",
+      "role": "pr-candidate",
+      "title": "fix(secrets): register resolved secret values for exact-value redaction",
+      "labels": [
+        "P2",
+        "security-sensitive-changed",
+        "security-review-required"
+      ],
+      "body": "Mirrored from `openclaw/openclaw#178361` (sanitized E2E lab fixture).\n\n## What Problem This Solves\n\nFixes: a secret resolved directly through the SecretRef resolver is not registered for exact-value redaction, so a secret whose shape the pattern redactor does not recognise can reach a log line, a console line or a diagnostic event in the clear.\n\n## User Impact\n\nUser impact: provider keys, self-hosted search keys and internal API tokens that are resolved through the secret resolver are now masked everywhere secrets are redacted, instead of only on the owner-assignment path.\n\n## Why This Change Was Made\n\nOpenClaw redacts secrets in two ways: by pattern (recognised vendor token shapes) and by exact value (a registry of resolved values). The exact-value path is what protects a secret with an unrecognised shape — a self-hosted key, an internal token.\n\nRegistration lived one layer above the resolver, in the owner-assignment path (`src/secrets/runtime-owner-assignments.ts`). `src/secrets/resolve.ts` never called `registerSecretValueForRedaction`, so every direct consumer of the resolver relied on pattern redaction alone:\n\n- `src/secrets/runtime-web-tools.ts:452` — web-search / web-fetch provider keys\n- `src/gateway/resolve-configured-secret-input-string.ts:76`\n- `src/secrets/audit.ts:401`\n- `src/plugin-sdk/secret-ref-runtime.ts:397` — the plugin-facing export\n\nEvery other producer in the codebase registers at the point it obtains a value, which made the resolver the odd one out. Registration now happens in the resolver, for the env, file and exec providers, so every resolution path protects the value. The owner-assignment call stays in place and is idempotent; re-registering a known value refreshes the registry's LRU order and returns without rebuilding the compiled matcher, so repeated resolution stays cheap.\n\n## Evidence\n\nNew regression test in `src/secrets/resolve.test.ts` asserts all three properties — the value is returned, it is present in the secret-redaction registry, and it is masked in a log line.\n\nThe test was proven to catch the defect: with the fix reverted and the test kept, the run reports\n\n```\nFAIL   secrets  src/secrets/resolve.test.ts > secret ref resolver > registers resolved secret values for exact-value redaction\nAssertionError: expected false to be true // Object.is equality\n Test Files  1 failed (1)\n      Tests  1 failed | 23 passed (24)\n```\n\nWith the fix restored:\n\n```\n$ node scripts/run-vitest.mjs run --config test/vitest/vitest.secrets.config.ts src/secrets/resolve.test.ts\n Test Files  1 passed (1)\n      Tests  24 passed (24)\n```\n\nConsumer suites for the redaction pipeline, cron validation, plugin scope lookup and gateway WS log redaction were re-run green (61 + 12 + 5 + 11 tests). The full fast unit shard is unchanged against its pre-change baseline: the same three pre-existing upstream failures, the same 12 910 passing tests, no new failure.\n\n## Files changed\n\n- `src/secrets/resolve.ts` — import `registerSecretValueForRedaction`, add the local registration helper, call it in `resolveEnvRefs`, `resolveFileRefs` (both return paths) and `resolveExecRefs`.\n- `src/secrets/resolve.test.ts` — new regression test; the global redaction registry is reset before and after the test so it cannot leak int\n\n---\nRelated mirror thread(s): #8, #9",
+      "refs": [
+        8,
+        9
+      ],
+      "branch": "pr/secrets-exact-value-redaction",
+      "behindMain": false,
+      "patch": {
+        "files": {
+          "src/secrets/redact.mjs": "// Exact-value secret redaction regardless of key prefix\nexport function redactResolvedValues(text, secretValues = []){\n  let out = String(text || '')\n  for(const val of secretValues){\n    if(typeof val === 'string' && val.length >= 4) out = out.split(val).join('[REDACTED]')\n  }\n  return out\n}\nexport function formatSecretMetadata(entry){ return { key: entry.key, kind: entry.kind, masked: true } }\n",
+          "test/secrets-exact.test.mjs": "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { formatSecretMetadata, redactResolvedValues } from '../src/secrets/redact.mjs'\ntest('redacts exact values and returns metadata only', () => {\n  assert.equal(redactResolvedValues('token=sk-live-9999', ['sk-live-9999']), 'token=[REDACTED]')\n  assert.equal(formatSecretMetadata({ key: 'CUSTOM_TOKEN', kind: 'env' }).masked, true)\n})\n"
+        }
+      }
+    }
+  ]
+}

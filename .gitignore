@@ -1,0 +1,10 @@
+.data/
+*.sqlite*
+.env*
+node_modules/
+reports/
+*.tgz
+.DS_Store
+__pycache__/
+e2e-lab/worktree/
+e2e-lab/golden.git/

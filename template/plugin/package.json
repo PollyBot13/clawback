@@ -1,0 +1,23 @@
+{
+  "name": "clawback-desk",
+  "version": "0.18.0",
+  "description": "Clawback maintainer decision desk plugin for OpenClaw: multi-repo GitHub issue/PR clustering, policy evaluation, verification against main, Follow-up tracking, and PR linking.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.js"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.3.24-beta.2",
+      "minGatewayVersion": "2026.3.24-beta.2"
+    },
+    "build": {
+      "openclawVersion": "2026.12.18-beta.1",
+      "pluginSdkVersion": "2026.12.18-beta.1"
+    }
+  }
+}

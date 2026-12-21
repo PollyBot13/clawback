@@ -1,0 +1,39 @@
+{
+  "repo": "PollyBot13/clawback-e2e-lab",
+  "createdAt": "2026-12-21T17:24:39.978Z",
+  "goldenMainSha": "ac8b04c8a6e307db78b1763d4a7ffb4bec58c62e",
+  "branches": [
+    "main",
+    "pr/telegram-topic-delete",
+    "pr/telegram-preserve-names",
+    "pr/telegram-close-reopen",
+    "pr/telegram-admin-delete-confirm",
+    "pr/model-discovery-proxy",
+    "pr/telegram-gate-reasoning",
+    "pr/gemini-compatible-model-check",
+    "pr/secrets-exact-value-redaction"
+  ],
+  "slotToNumber": {
+    "1": 1,
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "7": 7,
+    "8": 8,
+    "9": 9,
+    "10": 10,
+    "11": 11,
+    "12": 12,
+    "13": 13,
+    "14": 14,
+    "15": 15,
+    "16": 16,
+    "17": 17,
+    "18": 18,
+    "19": 19,
+    "20": 20
+  },
+  "exactSlotMatch": true
+}
