@@ -40,7 +40,7 @@ export function buildSimpleWorkflowSvg(){
     {n:'1',title:'Scan & Cluster',lines:['Pull open issues & PRs','Group around 1 question'],stroke:'#38bdf8',bg:'var(--bg-elevated)'},
     {n:'2',title:'Verify & Compare',lines:['Check main & PR diffs','Run OpenShell tests'],stroke:'#76b900',bg:'var(--bg-elevated)'},
     {n:'3',title:'Maintainer Decides',lines:['Pick or write policy','Tune per-thread impact'],stroke:'#ff5c5c',bg:'var(--bg-elevated)'},
-    {n:'4',title:'Guarded Execution',lines:['Simulation preflight OR','Live Confirm + SHA guard'],stroke:'#f59e0b',bg:'var(--bg-elevated)'},
+    {n:'4',title:'Guarded Execution',lines:['Dry run preflight OR','Live Confirm + SHA guard'],stroke:'#f59e0b',bg:'var(--bg-elevated)'},
     {n:'5',title:'Follow-up & Recall',lines:['Track superseding PR','Recall on future issues'],stroke:'#a78bfa',bg:'var(--bg-elevated)'}
   ]
 
@@ -132,7 +132,7 @@ function buildAdvancedWorkflowSvg(){
   arrow(676,329,708,329)
 
   // Lane 4 boxes
-  box(26,418,284,78,'Simulation Mode (Read-Only)',['Auto-enforced on read-only repos','Runs live preflight GET /issues/N','Stores Simulated receipt · 0 writes'],'#38bdf8')
+  box(26,418,284,78,'Dry Run Mode (Read-Only)',['Auto-enforced on read-only repos','Runs live preflight GET /issues/N','Stores dry-run receipt · 0 writes'],'#38bdf8')
   box(340,418,224,78,'LIVE Confirm Bar',['Explicit human confirmation','Never triggered by agent tools','Idempotency markers attached'],'#f59e0b')
   box(594,418,200,78,'Live Preflight Guards',['Open & unlocked check?','PR head SHA unchanged?','Fail closed if moved'],'#f59e0b')
   box(822,418,192,78,'Allowlisted Write / Drift',['POST comment / PATCH state','Blocked PR -> Refresh head','Draft reply preserved'],'#f59e0b')
@@ -161,7 +161,7 @@ const TOUR_SCREENS=[
     img:'/guide/01-inbox-multirepo.png',
     alt:'Annotated Clawback Inbox and Multi-Repo Switcher',
     callouts:[
-      {n:1,color:'blue',title:'Multi-Repo & Mode Switcher',text:'Switch between connected repositories in one click. Every repo keeps an isolated SQLite register. Blue dots indicate read-only Simulation mode; red dots indicate write-enabled LIVE repos.'},
+      {n:1,color:'blue',title:'Multi-Repo & Mode Switcher',text:'Switch between connected repositories in one click. Every repo keeps an isolated SQLite register. Blue dots indicate read-only Dry run mode; red dots indicate write-enabled LIVE repos.'},
       {n:2,color:'red',title:'Inbox Discovery Toolbar',text:'Find related cases clusters ungrouped threads; Group manually builds custom cases; + Add issue or PR pulls any #N thread on demand; Refresh & expand updates open threads and cross-references.'},
       {n:3,color:'red',title:'Uniform PR / ISSUE Thread Cards',text:'Clear PR and ISSUE badges, author handle, changed-file diff stats (+44 -0), and triage status at a glance.'},
       {n:4,color:'green',title:'Security & Protection Guards',text:'Sensitive or security-labeled threads automatically surface Security · Separate review and cannot be swept into a bulk closure without explicit human override.'}
@@ -214,8 +214,8 @@ const TOUR_SCREENS=[
     img:'/guide/05-activity-log.png',
     alt:'Annotated append-only Activity Log with OpenShell audit details',
     callouts:[
-      {n:1,color:'blue',title:'Source & Search Filters',text:'Filter by GitHub, Database, or Sessions, search by #issue / D-id / endpoint, hide simulated runs, or isolate Errors only.'},
-      {n:2,color:'green',title:'Session & Grouped Apply Rows',text:'Records OpenShell enforcement summaries, durations, Open ↗ session links, and grouped Apply passes separating Executed preflight GETs from Simulated writes.'},
+      {n:1,color:'blue',title:'Source & Search Filters',text:'Filter by GitHub, Database, or Sessions, search by #issue / D-id / endpoint, hide dry runs, or isolate Errors only.'},
+      {n:2,color:'green',title:'Session & Grouped Apply Rows',text:'Records OpenShell enforcement summaries, durations, Open ↗ session links, and grouped Apply passes separating Executed preflight GETs from Dry run writes.'},
       {n:3,color:'red',title:'Redacted Payload Inspector',text:'Click any row to inspect structured audit JSON (sessionKey, OpenShell blockedEvents, latencies). Tokens, bearer headers, and API keys are stripped before storage.'}
     ]
   },
@@ -227,7 +227,7 @@ const TOUR_SCREENS=[
     alt:'Annotated Settings repository list, execution mode, and scan controls',
     callouts:[
       {n:1,color:'blue',title:'Connected Repositories',text:'Switch active desks or remove unused entries from the switcher without deleting their local SQLite databases.'},
-      {n:2,color:'red',title:'Execution Mode Guard',text:'Read-only repos stay locked in Simulation mode automatically. Write-capable repos can toggle safely between Simulation mode and Live GitHub writes.'},
+      {n:2,color:'red',title:'Execution Mode Guard',text:'Read-only repos stay locked in Dry run mode automatically. Write-capable repos can toggle safely between Dry run mode and Live GitHub writes.'},
       {n:3,color:'green',title:'Reply Sync & Scan Controls',text:'Configure automatic reply-check cadence (Manual, 1h, 12h, 24h), scan sort order, batch size (1–10), and Issues vs. Issues & PRs scope.'}
     ]
   },
@@ -261,8 +261,8 @@ const PLAYBOOKS=[
     title:'Playbook B · Auditing a Public Upstream Repo Safely (Zero Risk)',
     steps:[
       'In Settings, connect any public repo where you do not hold write permissions (for example openclaw/openclaw).',
-      'Clawback automatically locks the desk into Simulation mode (blue status pill).',
-      'Exercise the full workflow — scanning, clustering, inline PR diffs, custom policy evaluation, OpenShell verification, Follow-up planning, and Apply (live preflight GETs + Simulated write receipts) — with zero upstream writes.'
+      'Clawback automatically locks the desk into Dry run mode (blue status pill).',
+      'Exercise the full workflow — scanning, clustering, inline PR diffs, custom policy evaluation, OpenShell verification, Follow-up planning, and Apply (live preflight GETs + dry-run receipts) — with zero upstream writes.'
     ]
   },
   {
@@ -378,7 +378,7 @@ export function renderHelpPage(state){
     wfHost.replaceChildren(wfMode==='simple'?buildSimpleWorkflowSvg():buildAdvancedWorkflowSvg())
     wfCaption.textContent=wfMode==='simple'
       ?'Answer one underlying question once across competing PRs and issues, verify claims in OpenShell, confirm writes explicitly, and let recorded rulings guide future triage.'
-      :'End-to-end 5-layer architecture: allowlisted rate-limited GitHub reads, isolated per-repo SQLite, Layer 1+2 OpenShell verification with OCSF audit telemetry, human decision gate, Simulation vs. Live Confirm + PR head-SHA drift guards, and Follow-up recall.'
+      :'End-to-end 5-layer architecture: allowlisted rate-limited GitHub reads, isolated per-repo SQLite, Layer 1+2 OpenShell verification with correlated OCSF audit telemetry, human decision gate, Dry run vs. Live Confirm + PR head-SHA drift guards, and Follow-up recall.'
   }
   paintWf()
 
@@ -423,15 +423,9 @@ export function renderHelpPage(state){
   el(playSec,'h2','Quick-start paths & daily playbooks')
   const paths=el(playSec,'div',null,'help-path-grid')
 
-  const p1=el(paths,'div',null,'help-path-card')
-  el(p1,'span','Zero credentials','pill-earned pill-earned-ok')
-  el(p1,'h3','Practice Sandbox')
-  el(p1,'p','Explore two realistic seeded decisions locally without touching GitHub.')
-  if(!state?.example)link(p1,'Open Practice Sandbox →','/practice/#home','inline-action')
-
   const p2=el(paths,'div',null,'help-path-card')
   el(p2,'span','Read-only · 0 writes','pill-earned pill-earned-info')
-  el(p2,'h3','Upstream Simulation')
+  el(p2,'h3','Upstream Dry run')
   el(p2,'p','Connect a public repo like openclaw/openclaw. Runs live preflight GETs with zero GitHub writes.')
   link(p2,'Connect in Settings →','#settings','inline-action')
 

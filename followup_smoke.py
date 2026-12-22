@@ -27,7 +27,7 @@ def start_server(port, env):
 
 # Part 1: Example workflow — Save -> #followup/1 -> Unified Follow-up commits -> #saved/1 ("Sent reply") -> Recall ("Tab")
 with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
-    env = dict(os.environ, PORT='14384', CLAWBACK_DIR=tmp)
+    env = dict(os.environ, PORT='14384', CLAWBACK_DIR=tmp, CLAWBACK_ENABLE_FIXTURE_ROUTES='1')
     server = start_server(14384, env)
     try:
         br = pw.chromium.launch()
@@ -704,11 +704,11 @@ process.exit(1)
         p.on('pageerror', lambda e: errors.append(str(e)))
         p.set_default_timeout(12000)
 
-        # 1. Connect repo 1 (acme/alpha -> Simulation) & scan
+        # 1. Connect repo 1 (acme/alpha -> Dry run) & scan
         p.goto('http://127.0.0.1:14387/#settings')
         p.locator('#field-github-repo').fill('acme/alpha')
         p.get_by_role('button', name='Connect', exact=True).click()
-        expect(p.locator('.mode-box-sim')).to_contain_text('Simulation · acme/alpha')
+        expect(p.locator('.mode-box-sim')).to_contain_text('Dry run · acme/alpha')
         p.get_by_role('button', name='Scan issues & PRs', exact=True).click()
         expect(p.locator('.card')).to_contain_text('Alpha CLI flag support')
 
@@ -729,7 +729,7 @@ process.exit(1)
         expect(p.locator('.repo-opt')).to_have_count(2)
         shot(p, 'v16-multi-repo-switcher')
         p.locator('.repo-opt[data-repo="acme/alpha"]').click()
-        expect(p.locator('.mode-box-sim')).to_contain_text('Simulation · acme/alpha')
+        expect(p.locator('.mode-box-sim')).to_contain_text('Dry run · acme/alpha')
         expect(p.locator('.card')).to_contain_text('Alpha CLI flag support')
 
         # 4. Trigger BOTH Get OpenClaw advice AND Verify against main, then navigate away -> NEITHER cancels!
@@ -801,7 +801,7 @@ process.exit(1)
         expect(p.locator('.status-pill')).to_have_text('Closed')
         p.locator('nav a[href="#log"]').click()
         expect(p.locator('.log-op-head').first).to_contain_text('2 steps')
-        expect(p.locator('.log-op-head').first).to_contain_text('1 simulated')
+        expect(p.locator('.log-op-head').first).to_contain_text('1 dry run')
         expect(p.locator('.log-op-head').first).to_contain_text('1 executed')
         expect(p.locator('.log-op-children .log-child')).to_have_count(2)
         shot(p, 'v16-activity-log-two-steps')

@@ -7,7 +7,7 @@ root=Path(os.environ.get('PLUGIN_ROOT','template/plugin')).resolve()
 port=14352
 url=f'http://127.0.0.1:{port}'
 def start():
-    server=subprocess.Popen(['node',str(root/'portal.js')],env=dict(os.environ,PORT=str(port),CLAWBACK_DIR=tmp))
+    server=subprocess.Popen(['node',str(root/'portal.js')],env=dict(os.environ,PORT=str(port),CLAWBACK_DIR=tmp,CLAWBACK_ENABLE_FIXTURE_ROUTES='1'))
     for _ in range(60):
         assert server.poll() is None
         try:
@@ -34,8 +34,7 @@ with tempfile.TemporaryDirectory() as tmp,sync_playwright() as pw:
         for page in [p,q]:
             page.set_default_timeout(4000)
             page.on('pageerror',lambda e: errors.append(str(e)))
-        p.goto(url)
-        click(p,'Try two decisions →')
+        p.goto(url+'/practice/#home')
         title(p,'invoice downloads')
         shot(p,'practice')
         data=state('/practice')

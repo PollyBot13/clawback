@@ -80,11 +80,10 @@ export function renderWelcome(state,{onReady}={}){
   loadReadiness(false)
 
   const leftFoot=el(left,'div',null,'welcome-links')
-  link(leftFoot,'Try two decisions →','/practice/#home','plain')
   link(leftFoot,'Maintainer Guide →','#help','plain')
   link(leftFoot,'All settings →','#settings','plain')
 
-  // Right: 1-click Connect & scan + 1-click live demo + offline practice
+  // Right: 1-click Connect & scan + 1-click live Dry run exploration
   el(right,'h2','Connect your first repository')
   el(right,'p','Connect any GitHub repo and scan your first batch in one click. Nothing is posted or closed on GitHub without your explicit confirmation.','note')
 
@@ -101,7 +100,7 @@ export function renderWelcome(state,{onReady}={}){
   safeCheck.type='checkbox'
   safeCheck.checked=true
   const safeBody=el(safeRow,'span',null,'welcome-safe-body')
-  el(safeBody,'strong','Start in safe Simulation mode first')
+  el(safeBody,'strong','Start in safe Dry run mode first')
   el(safeBody,'span','Reads GitHub live with zero writes. You can enable Live GitHub writes on write-capable repos anytime in Settings.','note')
 
   const optsDet=details(right,'Scan options (5 oldest issues & PRs)')
@@ -134,7 +133,7 @@ export function renderWelcome(state,{onReady}={}){
     const target=String(rawRepo||'').trim()
     if(!target){
       statusLine.className='connect-status guard'
-      statusLine.textContent='Enter a GitHub repository (for example, owner/repo) or try the public demo below.'
+      statusLine.textContent='Enter a GitHub repository (for example, owner/repo) or try openclaw/openclaw in Dry run mode below.'
       repoInput.focus()
       return
     }
@@ -155,7 +154,7 @@ export function renderWelcome(state,{onReady}={}){
       repoInput.value=repoName
       goBtn.textContent='Scanning '+limit+' '+(includePRs?'threads':'issues')+'…'
       statusLine.className='connect-status '+(conn?.trainingMode?'connect-readonly':'receipt-ok')
-      statusLine.textContent='Connected to '+repoName+(conn?.trainingMode?' (Simulation mode — zero GitHub writes)':'')+'. Scanning '+limit+' open '+(includePRs?'threads':'issues')+'…'
+      statusLine.textContent='Connected to '+repoName+(conn?.trainingMode?' (Dry run mode — zero GitHub writes)':'')+'. Scanning '+limit+' open '+(includePRs?'threads':'issues')+'…'
       await request('/scan',{repo:repoName,order:orderSel.value,limit,includePRs,startPage:1})
       if(n!==turn())return
       notice.textContent='Scanned '+repoName+' — ready to review.'
@@ -185,11 +184,10 @@ export function renderWelcome(state,{onReady}={}){
   const explore=el(right,'div',null,'welcome-explore')
   el(explore,'span','Or explore immediately','section-label')
   const exploreBtns=el(explore,'div',null,'welcome-explore-grid')
-  const demoBtn=button(exploreBtns,'Try '+DEMO_REPO+' (Simulation)',()=>{
+  const demoBtn=button(exploreBtns,'Try '+DEMO_REPO+' (Dry run)',()=>{
     repoInput.value=DEMO_REPO
     safeCheck.checked=true
     connectAndScan(DEMO_REPO,{safeFirst:true})
   },'btn-neutral')
-  demoBtn.title='Connects to openclaw/openclaw in read-only Simulation mode (zero GitHub writes) and scans 5 open threads.'
-  link(exploreBtns,'Offline practice sandbox (0 credentials)','/practice/#home','btn-neutral welcome-link-btn')
+  demoBtn.title='Connects to openclaw/openclaw in read-only Dry run mode (zero GitHub writes) and scans 5 open threads.'
 }

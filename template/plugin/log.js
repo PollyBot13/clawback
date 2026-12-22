@@ -11,7 +11,7 @@ function effectBadge(parent,ev){
     ?'eff-err'
     :ev.effect==='simulated'?'eff-sim':'eff-exec'
   const text=ev.effect==='simulated'
-    ?'Simulated · not sent'
+    ?'Dry run · not sent'
     :ev.effect==='failed'||ev.status==='error'||ev.status==='failed'
       ?'Failed'+(ev.status&&ev.status!=='failed'?' · '+ev.status:'')
       :ev.status==='blocked'
@@ -24,7 +24,7 @@ function effectBadge(parent,ev){
 function renderDetail(parent,ev){
   const box=el(parent,'div',null,'log-detail')
   const lines=[]
-  lines.push(['mode',ev.mode||'simulation'])
+  lines.push(['mode',ev.mode==='simulation'?'dry_run':(ev.mode||'dry_run')])
   if(ev.operationId)lines.push(['operation',ev.operationId])
   if(ev.target)lines.push(['target',ev.target])
   if(ev.detail&&typeof ev.detail==='object'){
@@ -95,7 +95,7 @@ export async function renderLogPage(state){
   const countLabel=el(meta,'span','','note')
 
   if(state?.example){
-    el(panel,'p','Activity logging is active on connected repositories (Simulation and Live modes). Open the main desk to inspect real GitHub, database, and session logs.','note')
+    el(panel,'p','Activity logging is active on connected repositories (Dry run and Live modes). Open the main desk to inspect real GitHub, database, and session logs.','note')
     return
   }
 
@@ -128,7 +128,7 @@ export async function renderLogPage(state){
   }
   const hideWrap=el(filters,'label',null,'log-toggle')
   const hideCb=el(hideWrap,'input');hideCb.type='checkbox'
-  hideWrap.append('Hide simulated')
+  hideWrap.append('Hide dry runs')
   hideCb.onchange=()=>{hideSimulated=hideCb.checked;load()}
 
   const errWrap=el(filters,'label',null,'log-toggle')
@@ -191,7 +191,7 @@ export async function renderLogPage(state){
             const failN=children.filter(c=>c.effect==='failed').length
             const badge=el(gRow,'span',null,'log-effect '+(failN?'eff-err':simN?'eff-sim':'eff-exec'))
             el(badge,'span','','dot')
-            badge.append([simN?simN+' simulated':'',execN?execN+' executed':'',failN?failN+' failed':''].filter(Boolean).join(' · ')||'Done')
+            badge.append([simN?simN+' dry run':'',execN?execN+' executed':'',failN?failN+' failed':''].filter(Boolean).join(' · ')||'Done')
             const childBox=el(gWrap,'div',null,'log-op-children')
             for(const ch of children)renderEventRow(childBox,ch,{child:true})
             const toggleGroup=()=>{

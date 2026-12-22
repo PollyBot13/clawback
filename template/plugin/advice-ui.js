@@ -111,19 +111,37 @@ function renderFormattedSummary(parent,md){
 
 function renderOpenShellBanner(parent,sandbox){
   if(!sandbox||sandbox.backend!=='openshell')return null
+  const state=sandbox.state||(sandbox.verified?'verified_enforcement':'evidence_unavailable')
+  const verified=state==='verified_enforcement'&&sandbox.verified!==false
   const blocked=Number(sandbox.blockedCount||0)
-  const banner=el(parent,'div',null,'openshell-banner'+(blocked>0?' has-blocks':''))
+  const toneClass=verified
+    ?(blocked>0?' has-blocks':'')
+    :state==='evidence_unavailable'
+      ?' is-unavailable'
+      :' has-blocks'
+  const banner=el(parent,'div',null,'openshell-banner'+toneClass)
   const head=el(banner,'div',null,'openshell-banner-head')
   el(head,'span','NVIDIA OpenShell','openshell-tag')
-  el(head,'strong',blocked>0
-    ?('Blocked '+blocked+' out-of-policy action'+(blocked===1?'':'s'))
-    :'Policy enforced · 0 violations')
+  const headline=verified
+    ?(blocked>0
+      ?('Verified enforcement · blocked '+blocked+' out-of-policy action'+(blocked===1?'':'s'))
+      :'Verified enforcement · 0 violations')
+    :state==='uncorrelated_telemetry'
+      ?'Telemetry uncorrelated (isolation unverified)'
+      :state==='collection_failed'
+        ?'Telemetry collection failed (isolation unverified)'
+        :'Sandbox evidence unavailable'
+  el(head,'strong',headline)
   const metaParts=[]
   if(sandbox.sandboxName)metaParts.push(sandbox.sandboxName)
   if(sandbox.policyHash)metaParts.push('policy '+String(sandbox.policyHash).slice(0,10))
-  if(Number.isFinite(sandbox.allowedCount)&&(sandbox.allowedCount>0||blocked>0))metaParts.push(sandbox.allowedCount+' allowed')
+  if(sandbox.executionId)metaParts.push(String(sandbox.executionId).slice(0,14))
+  if(verified&&Number.isFinite(sandbox.allowedCount)&&(sandbox.allowedCount>0||blocked>0))metaParts.push(sandbox.allowedCount+' allowed')
   else if(sandbox.phase)metaParts.push('sandbox '+String(sandbox.phase).toLowerCase())
   if(metaParts.length)el(head,'span',metaParts.join(' · '),'openshell-meta')
+  if(!verified&&sandbox.reason){
+    el(banner,'p',sandbox.reason,'openshell-reason')
+  }
   if(Array.isArray(sandbox.blockedEvents)&&sandbox.blockedEvents.length){
     const ul=el(banner,'ul',null,'openshell-events')
     for(const ev of sandbox.blockedEvents.slice(0,5)){
@@ -138,7 +156,16 @@ function renderOpenShellBanner(parent,sandbox){
 function renderVerificationDrawer(box,{state,kind,adviseInput,onAdviseReady,verification,chatTarget,hasVerifySession}){
   const hasSaved=Boolean(verification?.summary)
   const sb=verification?.sandbox
-  const sbSuffix=sb?.backend==='openshell'?(sb.blockedCount?(' · OpenShell blocked '+sb.blockedCount):' · OpenShell'):''
+  const sbState=sb?.state||(sb?.verified?'verified_enforcement':null)
+  const sbSuffix=sb?.backend!=='openshell'
+    ?''
+    :sbState==='verified_enforcement'
+      ?(sb.blockedCount?(' · OpenShell verified · blocked '+sb.blockedCount):' · OpenShell verified')
+      :sbState==='uncorrelated_telemetry'
+        ?' · OpenShell uncorrelated'
+        :sbState==='collection_failed'
+          ?' · OpenShell collection failed'
+          :' · OpenShell unverified'
   const det=details(box,hasSaved?'Live verification findings ('+stamp(verification.at)+sbSuffix+')':'Verification findings & manual re-evaluate')
   det.classList.add('verify-attach')
   if(sb?.backend==='openshell')renderOpenShellBanner(det,sb)

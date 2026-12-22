@@ -1,10 +1,273 @@
 // Durable per-action receipts and guarded idempotent execution (Workflow 2.1 steps 5-6).
+import {createHash,randomBytes} from 'node:crypto'
 import {automated} from './workflow.js'
 const now=()=>new Date().toISOString()
 
 export const actionId=(decisionId,key)=>'D-'+decisionId+'/'+key
-export const marker=(decisionId,key)=>'<!-- clawback:'+actionId(decisionId,key)+' -->'
 export const wantsClose=action=>action==='Close'||action==='Decline'
+
+export function canonicalReply(text){
+  return String(text||'').replace(/\r\n/g,'\n').trim()
+}
+
+export function replyDigest(text){
+  return createHash('sha256').update(canonicalReply(text)).digest('hex').slice(0,24)
+}
+
+export function bindingDigest({repo,threadKey,decisionId,replyHash,nonce}){
+  const payload=[
+    String(repo||'').trim().toLowerCase(),
+    String(threadKey||'').trim(),
+    String(decisionId||'').trim(),
+    String(replyHash||'').trim().toLowerCase(),
+    String(nonce||'').trim().toLowerCase()
+  ].join('|')
+  return createHash('sha256').update(payload).digest('hex').slice(0,24)
+}
+
+export function createExecutionNonce(){
+  return randomBytes(16).toString('hex')
+}
+
+export function executionMarker({actionRef,nonce,bind}){
+  if(!actionRef||!/^[a-f0-9]{32}$/i.test(String(nonce||''))||!/^[a-f0-9]{24}$/i.test(String(bind||''))){
+    throw Error('Execution marker requires a bound unpredictable nonce and digest.')
+  }
+  return '<!-- clawback:'+actionRef+' exec='+String(nonce).toLowerCase()+' sha='+String(bind).toLowerCase()+' -->'
+}
+
+export function marker(decisionId,key,{nonce,bind}={}){
+  const ref=actionId(decisionId,key)
+  if(!nonce||!bind){
+    throw Error('Execution marker requires an unpredictable execution nonce and content binding digest.')
+  }
+  return executionMarker({actionRef:ref,nonce,bind})
+}
+
+function normalizeActor(raw){
+  if(!raw)return {login:'',id:null}
+  if(typeof raw==='string')return {login:raw.trim().toLowerCase(),id:null}
+  const login=typeof raw.login==='string'?raw.login.trim().toLowerCase():''
+  const id=Number.isFinite(Number(raw.id))?Number(raw.id):null
+  return {login,id}
+}
+
+async function resolveExpectedActor(reader,expectedAuthor,writer){
+  const explicit=normalizeActor(expectedAuthor)
+  if(explicit.login)return explicit
+  if(typeof writer?.resolveActor==='function'){
+    try{
+      const resolved=normalizeActor(await writer.resolveActor())
+      if(resolved.login)return resolved
+    }catch{}
+  }
+  if(typeof reader==='function'){
+    try{
+      const viewer=await reader('user')
+      return normalizeActor(viewer)
+    }catch{}
+  }
+  return {login:'',id:null}
+}
+
+function buildCommentIntent({existingIntent,repo,threadKey,decisionId,actionRef,replyText,actor}){
+  const cleanRepo=String(repo||'').trim()
+  const cleanThread=String(threadKey||'').trim()
+  const cleanDecision=String(decisionId||'').trim()
+  const cleanRef=String(actionRef||'').trim()
+  const hash=replyDigest(replyText)
+  const prev=existingIntent&&typeof existingIntent==='object'?existingIntent:null
+  const canReuse=Boolean(
+    prev
+    &&String(prev.repo||'').toLowerCase()===cleanRepo.toLowerCase()
+    &&prev.threadKey===cleanThread
+    &&String(prev.decisionId||'')===cleanDecision
+    &&prev.actionRef===cleanRef
+    &&prev.replyHash===hash
+    &&/^[a-f0-9]{32}$/i.test(String(prev.nonce||''))
+    &&prev.bind===bindingDigest({repo:cleanRepo,threadKey:cleanThread,decisionId:cleanDecision,replyHash:hash,nonce:prev.nonce})
+    &&prev.tag===executionMarker({actionRef:cleanRef,nonce:prev.nonce,bind:prev.bind})
+  )
+  if(canReuse){
+    return {
+      ...prev,
+      expectedAuthor:actor?.login||prev.expectedAuthor||'',
+      expectedAuthorId:actor?.id??prev.expectedAuthorId??null
+    }
+  }
+  const nonce=createExecutionNonce()
+  const bind=bindingDigest({repo:cleanRepo,threadKey:cleanThread,decisionId:cleanDecision,replyHash:hash,nonce})
+  const tag=executionMarker({actionRef:cleanRef,nonce,bind})
+  return {
+    actionRef:cleanRef,
+    repo:cleanRepo,
+    threadKey:cleanThread,
+    decisionId:cleanDecision,
+    replyHash:hash,
+    nonce,
+    bind,
+    tag,
+    expectedAuthor:actor?.login||'',
+    expectedAuthorId:actor?.id??null,
+    createdAt:now()
+  }
+}
+
+function matchesCommentThreadIdentity(comment,repo,issueNumber){
+  const repoLow=String(repo||'').toLowerCase()
+  const expectedApiSuffix='/repos/'+repoLow+'/issues/'+issueNumber
+  if(typeof comment?.issue_url==='string'&&comment.issue_url.trim()){
+    if(!comment.issue_url.trim().toLowerCase().endsWith(expectedApiSuffix))return false
+  }
+  if(typeof comment?.html_url==='string'&&comment.html_url.trim()){
+    const low=comment.html_url.trim().toLowerCase()
+    const issuePart='/'+repoLow+'/issues/'+issueNumber
+    const prPart='/'+repoLow+'/pull/'+issueNumber
+    if(!low.includes(issuePart)&&!low.includes(prPart))return false
+  }
+  return true
+}
+
+export function validateReceiptComment({comment,repo,issueNumber,intent,actor}){
+  if(!comment||typeof comment!=='object'||typeof comment.body!=='string'){
+    return {ok:false,code:'invalid_comment',reason:'Candidate GitHub comment payload is missing a body.'}
+  }
+  const expectedLogin=(actor?.login||intent?.expectedAuthor||'').trim().toLowerCase()
+  const expectedId=actor?.id??intent?.expectedAuthorId??null
+  if(!expectedLogin){
+    return {ok:false,code:'unauthenticated_actor',reason:'Expected GitHub author identity could not be authenticated; refusing to trust unauthenticated comment marker.'}
+  }
+  const authorLogin=String(comment.user?.login||'').trim().toLowerCase()
+  if(!authorLogin||authorLogin!==expectedLogin){
+    return {
+      ok:false,
+      code:'author_mismatch',
+      reason:'Marker comment author @'+(authorLogin||'unknown')+' does not match authenticated actor @'+expectedLogin+'.'
+    }
+  }
+  if(expectedId!==null&&comment.user?.id!=null&&Number(comment.user.id)!==Number(expectedId)){
+    return {
+      ok:false,
+      code:'author_id_mismatch',
+      reason:'Marker comment author ID does not match authenticated actor @'+expectedLogin+'.'
+    }
+  }
+  if(!matchesCommentThreadIdentity(comment,repo,issueNumber)){
+    return {
+      ok:false,
+      code:'thread_mismatch',
+      reason:'Retrieved comment repository or thread identity does not match '+repo+'#'+issueNumber+'.'
+    }
+  }
+
+  const normBody=canonicalReply(comment.body)
+  const suffix='\n\n'+intent.tag
+  if(!normBody.endsWith(suffix)){
+    return {
+      ok:false,
+      code:'quoted_or_forged_marker',
+      reason:'Execution marker on comment #'+(comment.id||'?')+' is quoted, embedded, or has a mismatched execution token.'
+    }
+  }
+  const prefix=normBody.slice(0,normBody.length-suffix.length)
+  if(prefix.includes(intent.tag)||prefix.includes('<!-- clawback:'+intent.actionRef)){
+    return {
+      ok:false,
+      code:'quoted_or_forged_marker',
+      reason:'Execution marker appears inside quoted or duplicated comment body text.'
+    }
+  }
+  const parsedTag=intent.tag.match(/^<!-- clawback:([^\s]+)\s+exec=([a-f0-9]{32})\s+sha=([a-f0-9]{24})\s+-->$/i)
+  if(!parsedTag){
+    return {ok:false,code:'invalid_marker',reason:'Invalid execution marker structure.'}
+  }
+  const [,tagRef,tagNonce,tagBind]=parsedTag
+  const expectedBind=bindingDigest({
+    repo:intent.repo,
+    threadKey:intent.threadKey,
+    decisionId:intent.decisionId,
+    replyHash:intent.replyHash,
+    nonce:tagNonce
+  })
+  if(tagRef!==intent.actionRef||tagNonce.toLowerCase()!==intent.nonce.toLowerCase()||tagBind.toLowerCase()!==expectedBind){
+    return {ok:false,code:'binding_mismatch',reason:'Execution marker binding digest does not match this approved action.'}
+  }
+
+  const actualHash=replyDigest(prefix)
+  if(actualHash!==intent.replyHash){
+    return {
+      ok:false,
+      code:'content_mismatch',
+      reason:'Retrieved comment body does not match the approved reply content digest.'
+    }
+  }
+
+  return {
+    ok:true,
+    commentId:comment.id,
+    url:comment.html_url,
+    author:authorLogin,
+    replyHash:actualHash,
+    nonce:intent.nonce,
+    bind:intent.bind,
+    at:comment.created_at||now()
+  }
+}
+
+async function verifyCommentReceipt({reader,repo,issueNumber,intent,actor,persistedCommentId}){
+  // Step A: On retry with a persisted GitHub comment ID, fetch and validate that exact comment first.
+  if(persistedCommentId!=null&&String(persistedCommentId).trim()){
+    let fetched=null
+    try{
+      fetched=await reader('repos/'+repo+'/issues/comments/'+encodeURIComponent(String(persistedCommentId)))
+    }catch(err){
+      return {
+        status:'conflict',
+        error:{
+          code:'persisted_comment_unreachable',
+          reason:'Previously recorded comment #'+persistedCommentId+' could not be retrieved for verification: '+(err?.message||'read failed')
+        },
+        comment:null
+      }
+    }
+    const check=validateReceiptComment({comment:fetched,repo,issueNumber,intent,actor})
+    if(check.ok)return {status:'verified',verified:check,comment:fetched}
+    return {status:'conflict',error:check,comment:fetched}
+  }
+
+  // Step B: Fallback discovery across thread comments — detect both legitimate receipts and forged/conflicting markers.
+  const actionPrefix='<!-- clawback:'+intent.actionRef
+  const validHits=[]
+  const conflicts=[]
+  for(let page=1;page<=5;page++){
+    const comments=await reader('repos/'+repo+'/issues/'+issueNumber+'/comments?per_page=100&page='+page)
+    if(!Array.isArray(comments)||!comments.length)break
+    for(const c of comments){
+      if(typeof c?.body!=='string')continue
+      if(!c.body.includes(intent.tag)&&!c.body.includes(actionPrefix))continue
+      const check=validateReceiptComment({comment:c,repo,issueNumber,intent,actor})
+      if(check.ok)validHits.push({comment:c,verified:check})
+      else conflicts.push({comment:c,error:check})
+    }
+    if(comments.length<100)break
+  }
+
+  if(conflicts.length>0){
+    const first=conflicts[0]
+    return {status:'conflict',error:first.error,comment:first.comment}
+  }
+  if(validHits.length>1){
+    return {
+      status:'conflict',
+      error:{code:'multiple_markers',reason:'Multiple matching receipt comments were found on #'+issueNumber+'; review required.'},
+      comment:validHits[0].comment
+    }
+  }
+  if(validHits.length===1){
+    return {status:'verified',verified:validHits[0].verified,comment:validHits[0].comment}
+  }
+  return {status:'none'}
+}
 
 export function loadReceipts(store,decisionId){
   return store.loadReceipts(decisionId)
@@ -76,25 +339,33 @@ export function summarizeDecision(entry,receipts,indexed){
   return {buckets,rowReceipts,progress}
 }
 
-async function findExistingMarker(reader,repo,issueNumber,tag){
-  for(let page=1;page<=5;page++){
-    const comments=await reader('repos/'+repo+'/issues/'+issueNumber+'/comments?per_page=100&page='+page)
-    if(!Array.isArray(comments)||!comments.length)return null
-    const hit=comments.find(c=>typeof c.body==='string'&&c.body.includes(tag))
-    if(hit)return hit
-    if(comments.length<100)return null
+function isVerifiedCommentStep(step){
+  return Boolean(step&&['done','already_done'].includes(step.status)&&step.verified===true&&step.id!=null)
+}
+
+function buildVerifiedCommentStep(verified,intent){
+  return {
+    status:'already_done',
+    verified:true,
+    id:verified.commentId,
+    url:verified.url,
+    author:verified.author,
+    replyHash:verified.replyHash,
+    nonce:verified.nonce,
+    bind:verified.bind,
+    intent,
+    at:verified.at
   }
-  return null
 }
 
 // Preflight gate + durable idempotent execution for one thread in a saved shared decision.
-export async function executeDecisionRow(store,{entry,key,close,closeReason,body,dryRun=false,simulate=false,operationId=null},{reader,writer,markClosed,log}){
+export async function executeDecisionRow(store,{entry,key,close,closeReason,body,dryRun=false,simulate=false,operationId=null},{reader,writer,markClosed,log,expectedAuthor=null}){
   const index=entry.group.items.findIndex(i=>i.key===key)
   if(index<0)throw Error('Thread not found in this decision.')
   const item=entry.group.items[index]
   const row=entry.plan.rows[index]
   if(row.action==='Untouched')throw Error('Separate threads cannot be executed from this decision.')
-  if(!dryRun&&!simulate&&!writer)throw Error('GitHub sandbox writes are disabled. Enable CLAWBACK_SANDBOX_WRITE=1 on a private sandbox or use Simulation mode.')
+  if(!dryRun&&!simulate&&!writer)throw Error('GitHub sandbox writes are disabled. Enable CLAWBACK_SANDBOX_WRITE=1 on a private sandbox or use Dry run mode.')
 
   const repo=entry.group.repo
   const id=actionId(entry.id,item.key)
@@ -106,10 +377,9 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
   const shouldClose=close!==undefined?!!close:wantsClose(row.action)
   const stateReason=(closeReason||row.closeReason)==='completed'?'completed':'not_planned'
   const isFreshFollowUpReply=Boolean(customBody&&doneStep(steps.comment?.status))
-  const tag=isFreshFollowUpReply?('<!-- clawback:'+id+'/reply/'+Date.now()+' -->'):marker(entry.id,item.key)
-  const mode=dryRun||simulate?'simulation':'live'
+  const mode=dryRun||simulate?'dry_run':'live'
 
-  // Step 1: Pre-execution safety gate — recheck live GitHub state before every write or simulation.
+  // Step 1: Pre-execution safety gate — recheck live GitHub state before every write or dry run.
   const t0=Date.now()
   const fresh=await reader('repos/'+repo+'/issues/'+item.id)
   log?.({
@@ -142,17 +412,65 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
     }
   }
 
-  // Step 2: Check idempotency marker against GitHub comments so retries never double-post.
-  let priorComment=null
-  if(shouldComment&&!isFreshFollowUpReply&&!['done','already_done','dry_run'].includes(steps.comment?.status)){
-    priorComment=await findExistingMarker(reader,repo,item.id,tag)
+  // Step 2: Authenticate expected GitHub actor, bind unpredictable execution intent, and verify any prior receipt comment.
+  let actor={login:'',id:null}
+  let intent=null
+  let verification={status:'none'}
+  if(shouldComment&&!simulate){
+    actor=await resolveExpectedActor(reader,expectedAuthor,writer)
+    const actionRef=isFreshFollowUpReply?(id+'/reply'):id
+    intent=buildCommentIntent({
+      existingIntent:isFreshFollowUpReply?null:steps.comment?.intent,
+      repo,
+      threadKey:item.key,
+      decisionId:entry.id,
+      actionRef,
+      replyText,
+      actor
+    })
+    if(!isFreshFollowUpReply&&steps.comment?.status!=='dry_run'){
+      const persistedId=['done','already_done'].includes(steps.comment?.status)?steps.comment?.id:null
+      verification=await verifyCommentReceipt({
+        reader,
+        repo,
+        issueNumber:item.id,
+        intent,
+        actor,
+        persistedCommentId:persistedId
+      })
+    }
+  }
+
+  if(verification.status==='conflict'){
+    const errInfo=verification.error
+    const blocked={
+      id,decisionId:entry.id,key:item.key,action:row.action,status:'blocked',
+      mode:dryRun?'dry_run':'github',
+      steps,attempts:(existing?.attempts||0)+1,at:now(),
+      note:'Receipt verification blocked closure on #'+item.id+': '+errInfo.reason+' Manual review required.',
+      receiptVerificationError:{
+        code:errInfo.code,
+        reason:errInfo.reason,
+        commentId:verification.comment?.id??null,
+        commentUrl:verification.comment?.html_url??null,
+        author:verification.comment?.user?.login??null
+      },
+      lastAttempt:{reply:replyText,close:shouldClose,closeReason:stateReason}
+    }
+    log?.({
+      operationId,mode,source:'github',
+      action:'Blocked execution: unauthenticated or conflicting receipt marker on '+item.type+' #'+item.id,
+      target:'#'+item.id,effect:'failed',status:'blocked',
+      detail:blocked.receiptVerificationError
+    })
+    return dryRun?{dryRun:true,blocked:true,receipt:blocked,planned:[]}:{receipt:saveReceipt(store,blocked)}
   }
 
   if(dryRun){
     const planned=[]
     if(shouldComment){
-      if(!isFreshFollowUpReply&&(['done','already_done'].includes(steps.comment?.status)||priorComment)){
-        planned.push({step:'comment',status:'already_done',summary:'Comment already posted on GitHub (idempotency marker found).',url:steps.comment?.url||priorComment?.html_url})
+      if(!isFreshFollowUpReply&&verification.status==='verified'){
+        planned.push({step:'comment',status:'already_done',summary:'Approved comment verified on GitHub (authenticated author & content digest matched).',url:verification.verified.url})
       }else{
         planned.push({step:'comment',method:'POST',path:'repos/'+repo+'/issues/'+item.id+'/comments',summary:'Post approved reply to '+item.type+' #'+item.id})
       }
@@ -176,7 +494,7 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
     }
     const patchPayload=item.type==='PR'?{state:'closed'}:{state:'closed',state_reason:stateReason}
     log?.({
-      operationId,mode:'simulation',source:'github',
+      operationId,mode:'dry_run',source:'github',
       action:(shouldComment&&shouldClose?'Post reply & close ':shouldClose?'Close ':'Post reply on ')+item.type+' #'+item.id+(shouldClose&&item.type!=='PR'?' ('+stateReason.replace('_',' ')+')':''),
       target:(shouldComment&&shouldClose?'POST + PATCH':shouldClose?'PATCH':'POST')+' /issues/'+item.id,
       effect:'simulated',status:'dry_run',
@@ -192,13 +510,13 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
         steps,replies,latestReply:null,attempts:(existing?.attempts||0)+1,at:ts,note:'Closed'+(item.type==='PR'?'':' ('+stateReason.replace('_',' ')+')')+'.'}
       markClosed?.(item.key,{state:'Closed',closeReason:item.type==='PR'?undefined:stateReason,mode:'dry_run',at:ts,closedAt:ts})
       const saved=saveReceipt(store,receipt)
-      log?.({operationId,mode:'simulation',source:'database',action:'Stored simulated close receipt for '+item.type+' #'+item.id,target:'sqlite',effect:'executed',status:'ok'})
+      log?.({operationId,mode:'dry_run',source:'database',action:'Stored dry-run close receipt for '+item.type+' #'+item.id,target:'sqlite',effect:'executed',status:'ok'})
       return {receipt:saved}
     }
     const receipt={id,decisionId:entry.id,key:item.key,action:row.action,status:'sent',mode:'dry_run',
       steps,replies,latestReply:null,attempts:(existing?.attempts||0)+1,at:ts,note:'Reply recorded.'}
     const saved=saveReceipt(store,receipt)
-    log?.({operationId,mode:'simulation',source:'database',action:'Stored simulated reply receipt for '+item.type+' #'+item.id,target:'sqlite',effect:'executed',status:'ok'})
+    log?.({operationId,mode:'dry_run',source:'database',action:'Stored dry-run reply receipt for '+item.type+' #'+item.id,target:'sqlite',effect:'executed',status:'ok'})
     return {receipt:saved}
   }
 
@@ -206,21 +524,34 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
   const receipt={id,decisionId:entry.id,key:item.key,action:row.action,closeReason:shouldClose&&item.type!=='PR'?stateReason:undefined,status:'pending',mode:'github',
     steps,replies,latestReply:null,attempts:(existing?.attempts||0)+1,at:now()}
 
-  // Step 3: Execute comment step idempotently.
+  // Step 3: Execute comment step with pre-write persisted execution intent and authenticated verification.
   if(shouldComment){
-    if(!isFreshFollowUpReply&&['done','already_done'].includes(steps.comment?.status)){
-      // Never replay a confirmed comment.
-    }else if(!isFreshFollowUpReply&&priorComment){
-      steps.comment={status:'already_done',url:priorComment.html_url,id:priorComment.id,at:priorComment.created_at||now()}
+    if(!isFreshFollowUpReply&&verification.status==='verified'){
+      steps.comment=buildVerifiedCommentStep(verification.verified,intent)
     }else{
+      // Persist unpredictable execution intent BEFORE calling GitHub write API so crash recovery stays bound.
+      steps.comment={status:'pending',verified:false,intent,at:now()}
+      saveReceipt(store,receipt)
       const tC=Date.now()
       try{
-        const posted=await writer('POST','repos/'+repo+'/issues/'+item.id+'/comments',{body:replyText+'\n\n'+tag})
-        steps.comment={status:'done',url:posted.html_url,id:posted.id,at:posted.created_at||now()}
+        const posted=await writer('POST','repos/'+repo+'/issues/'+item.id+'/comments',{body:canonicalReply(replyText)+'\n\n'+intent.tag})
+        const postedAuthor=String(posted?.user?.login||actor.login||'').trim().toLowerCase()||null
+        steps.comment={
+          status:'done',
+          verified:posted?.id!=null,
+          url:posted.html_url,
+          id:posted.id,
+          author:postedAuthor,
+          replyHash:intent.replyHash,
+          nonce:intent.nonce,
+          bind:intent.bind,
+          intent,
+          at:posted.created_at||now()
+        }
         replies.push({text:replyText,url:posted.html_url,at:steps.comment.at})
-        log?.({operationId,mode:'live',source:'github',action:'Posted comment on '+item.type+' #'+item.id,target:'POST /issues/'+item.id+'/comments',effect:'executed',status:'201',durationMs:Date.now()-tC,detail:{url:posted.html_url,body:replyText}})
+        log?.({operationId,mode:'live',source:'github',action:'Posted comment on '+item.type+' #'+item.id,target:'POST /issues/'+item.id+'/comments',effect:'executed',status:'201',durationMs:Date.now()-tC,detail:{url:posted.html_url,commentId:posted.id,replyHash:intent.replyHash,body:replyText}})
       }catch(error){
-        steps.comment={status:'failed',error:error.message,at:now()}
+        steps.comment={status:'failed',verified:false,error:error.message,intent,at:now()}
         receipt.status='failed'
         receipt.note=error.message
         receipt.lastAttempt={reply:replyText,close:shouldClose,closeReason:stateReason}
@@ -230,8 +561,15 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
     }
   }
 
-  // Step 4: Execute close step idempotently (only after comment succeeds).
+  // Step 4: Execute close step idempotently (ONLY after any required reply is verified).
   if(shouldClose){
+    if(shouldComment&&!isVerifiedCommentStep(steps.comment)){
+      receipt.status='blocked'
+      receipt.note='Closure blocked on #'+item.id+': approved reply comment could not be verified.'
+      receipt.lastAttempt={reply:replyText,close:shouldClose,closeReason:stateReason}
+      log?.({operationId,mode:'live',source:'github',action:'Blocked closure on '+item.type+' #'+item.id+': unverified reply receipt',target:'#'+item.id,effect:'failed',status:'blocked'})
+      return {receipt:saveReceipt(store,receipt)}
+    }
     if(['done','already_done'].includes(steps.close?.status)){
       // Already confirmed closed.
     }else if(fresh.state==='closed'){
@@ -385,21 +723,21 @@ export async function applyDecisionFollowUp(store,{entry,actions=[],simulate=fal
 }
 
 // Guarded idempotent execution for single-thread decisions (matching shared decision safety gates).
-export async function executeSingleThread({row,close,closeReason,dryRun=false,simulate=false,operationId=null},{reader,writer,saveRow,log}){
+export async function executeSingleThread({row,close,closeReason,dryRun=false,simulate=false,operationId=null},{reader,writer,saveRow,log,expectedAuthor=null}){
   const p=row.packet, d=row.decision
   if(!d||d.groupId)throw Error('No standalone decision to execute.')
-  if(!dryRun&&!simulate&&!writer)throw Error('GitHub sandbox writes are disabled. Enable CLAWBACK_SANDBOX_WRITE=1 or use Simulation mode.')
+  if(!dryRun&&!simulate&&!writer)throw Error('GitHub sandbox writes are disabled. Enable CLAWBACK_SANDBOX_WRITE=1 or use Dry run mode.')
 
   const existing=row.execution||null
   const steps=structuredClone(existing?.steps||{})
-  const shouldComment=!!d.reply?.trim()
+  const replyText=(d.reply||'').trim()
+  const shouldComment=Boolean(replyText)
   const shouldClose=close!==undefined?!!close:d.action==='Propose closure'
   if(!shouldComment&&!shouldClose)throw Error('No GitHub comment or close action on this decision.')
   const stateReason=closeReason||(['Fixed on main','Solved differently'].includes(d.category)?'completed':'not_planned')
-  const tag='<!-- clawback:'+d.id+' -->'
-  const mode=dryRun||simulate?'simulation':'live'
+  const mode=dryRun||simulate?'dry_run':'live'
 
-  // Step 1: Recheck live GitHub state before writing or simulating.
+  // Step 1: Recheck live GitHub state before writing or running dry run.
   const t0=Date.now()
   const fresh=await reader('repos/'+p.repo+'/issues/'+p.id)
   log?.({operationId,mode,source:'github',action:'Preflight check verified '+(p.type||'Issue')+' #'+p.id+' ('+fresh.state+')',target:'GET /issues/'+p.id,effect:'executed',status:'200',durationMs:Date.now()-t0,detail:{state:fresh.state,locked:Boolean(fresh.locked)}})
@@ -422,17 +760,56 @@ export async function executeSingleThread({row,close,closeReason,dryRun=false,si
     }
   }
 
-  // Step 2: Check idempotency marker so retries never double-post.
-  let priorComment=null
-  if(shouldComment&&!['done','already_done','dry_run'].includes(steps.comment?.status)){
-    priorComment=await findExistingMarker(reader,p.repo,p.id,tag)
+  // Step 2: Authenticate expected GitHub actor, bind unpredictable execution intent, and verify any prior receipt comment.
+  let actor={login:'',id:null}
+  let intent=null
+  let verification={status:'none'}
+  if(shouldComment&&!simulate){
+    actor=await resolveExpectedActor(reader,expectedAuthor,writer)
+    intent=buildCommentIntent({
+      existingIntent:steps.comment?.intent,
+      repo:p.repo,
+      threadKey:p.key,
+      decisionId:d.id,
+      actionRef:d.id,
+      replyText,
+      actor
+    })
+    if(steps.comment?.status!=='dry_run'){
+      const persistedId=['done','already_done'].includes(steps.comment?.status)?steps.comment?.id:null
+      verification=await verifyCommentReceipt({
+        reader,
+        repo:p.repo,
+        issueNumber:p.id,
+        intent,
+        actor,
+        persistedCommentId:persistedId
+      })
+    }
+  }
+
+  if(verification.status==='conflict'){
+    const errInfo=verification.error
+    row.execution={
+      id:d.id,status:'blocked',mode:dryRun?'dry_run':'github',steps,attempts:(existing?.attempts||0)+1,at:now(),
+      note:'Receipt verification blocked closure on #'+p.id+': '+errInfo.reason+' Manual review required.',
+      receiptVerificationError:{
+        code:errInfo.code,
+        reason:errInfo.reason,
+        commentId:verification.comment?.id??null,
+        commentUrl:verification.comment?.html_url??null,
+        author:verification.comment?.user?.login??null
+      }
+    }
+    log?.({operationId,mode,source:'github',action:'Blocked execution: unauthenticated or conflicting receipt marker on #'+p.id,target:'#'+p.id,effect:'failed',status:'blocked',detail:row.execution.receiptVerificationError})
+    return dryRun?{dryRun:true,blocked:true,execution:row.execution,planned:[]}:saveRow(row)
   }
 
   if(dryRun){
     const planned=[]
     if(shouldComment){
-      planned.push(['done','already_done'].includes(steps.comment?.status)||priorComment
-        ?{step:'comment',status:'already_done',url:steps.comment?.url||priorComment?.html_url}
+      planned.push(verification.status==='verified'
+        ?{step:'comment',status:'already_done',url:verification.verified.url}
         :{step:'comment',method:'POST',path:'repos/'+p.repo+'/issues/'+p.id+'/comments'})
     }
     if(shouldClose){
@@ -448,11 +825,11 @@ export async function executeSingleThread({row,close,closeReason,dryRun=false,si
     if(shouldComment&&!doneStep(steps.comment?.status))steps.comment={status:'dry_run',at:ts}
     const patchPayload=p.type==='PR'?{state:'closed'}:{state:'closed',state_reason:stateReason}
     log?.({
-      operationId,mode:'simulation',source:'github',
+      operationId,mode:'dry_run',source:'github',
       action:(shouldComment&&shouldClose?'Post reply & close ':shouldClose?'Close ':'Post reply on ')+(p.type||'Issue')+' #'+p.id+(shouldClose&&p.type!=='PR'?' ('+stateReason.replace('_',' ')+')':''),
       target:(shouldComment&&shouldClose?'POST + PATCH':shouldClose?'PATCH':'POST')+' /issues/'+p.id,
       effect:'simulated',status:'dry_run',
-      detail:{...(shouldComment?{wouldPost:{path:'repos/'+p.repo+'/issues/'+p.id+'/comments',body:d.reply.trim()}}:{}),...(shouldClose?{wouldPatch:{path:'repos/'+p.repo+'/issues/'+p.id,body:patchPayload}}:{})}
+      detail:{...(shouldComment?{wouldPost:{path:'repos/'+p.repo+'/issues/'+p.id+'/comments',body:replyText}}:{}),...(shouldClose?{wouldPatch:{path:'repos/'+p.repo+'/issues/'+p.id,body:patchPayload}}:{})}
     })
     if(shouldClose){
       steps.close={status:fresh.state==='closed'?'already_done':'dry_run',state:'closed',reason:p.type==='PR'?undefined:stateReason,at:ts}
@@ -466,20 +843,33 @@ export async function executeSingleThread({row,close,closeReason,dryRun=false,si
 
   const execution={id:d.id,status:'pending',mode:'github',steps,attempts:(existing?.attempts||0)+1,at:now()}
 
-  // Step 3: Post comment idempotently.
+  // Step 3: Post comment idempotently with pre-write persisted execution intent.
   if(shouldComment){
-    if(['done','already_done'].includes(steps.comment?.status)){
-      // Already posted.
-    }else if(priorComment){
-      steps.comment={status:'already_done',url:priorComment.html_url,id:priorComment.id,at:priorComment.created_at||now()}
+    if(verification.status==='verified'){
+      steps.comment=buildVerifiedCommentStep(verification.verified,intent)
     }else{
+      steps.comment={status:'pending',verified:false,intent,at:now()}
+      row.execution=execution
+      saveRow(row)
       const tC=Date.now()
       try{
-        const posted=await writer('POST','repos/'+p.repo+'/issues/'+p.id+'/comments',{body:d.reply.trim()+'\n\n'+tag})
-        steps.comment={status:'done',url:posted.html_url,id:posted.id,at:posted.created_at||now()}
-        log?.({operationId,mode:'live',source:'github',action:'Posted comment on '+(p.type||'Issue')+' #'+p.id,target:'POST /issues/'+p.id+'/comments',effect:'executed',status:'201',durationMs:Date.now()-tC,detail:{url:posted.html_url,body:d.reply.trim()}})
+        const posted=await writer('POST','repos/'+p.repo+'/issues/'+p.id+'/comments',{body:canonicalReply(replyText)+'\n\n'+intent.tag})
+        const postedAuthor=String(posted?.user?.login||actor.login||'').trim().toLowerCase()||null
+        steps.comment={
+          status:'done',
+          verified:posted?.id!=null,
+          url:posted.html_url,
+          id:posted.id,
+          author:postedAuthor,
+          replyHash:intent.replyHash,
+          nonce:intent.nonce,
+          bind:intent.bind,
+          intent,
+          at:posted.created_at||now()
+        }
+        log?.({operationId,mode:'live',source:'github',action:'Posted comment on '+(p.type||'Issue')+' #'+p.id,target:'POST /issues/'+p.id+'/comments',effect:'executed',status:'201',durationMs:Date.now()-tC,detail:{url:posted.html_url,commentId:posted.id,replyHash:intent.replyHash,body:replyText}})
       }catch(error){
-        steps.comment={status:'failed',error:error.message,at:now()}
+        steps.comment={status:'failed',verified:false,error:error.message,intent,at:now()}
         execution.status='failed'
         execution.note=error.message
         row.execution=execution
@@ -489,8 +879,15 @@ export async function executeSingleThread({row,close,closeReason,dryRun=false,si
     }
   }
 
-  // Step 4: Close on GitHub idempotently (only after comment succeeds).
+  // Step 4: Close on GitHub idempotently (ONLY after any required reply is verified).
   if(shouldClose){
+    if(shouldComment&&!isVerifiedCommentStep(steps.comment)){
+      execution.status='blocked'
+      execution.note='Closure blocked on #'+p.id+': approved reply comment could not be verified.'
+      row.execution=execution
+      log?.({operationId,mode:'live',source:'github',action:'Blocked closure on #'+p.id+': unverified reply receipt',target:'#'+p.id,effect:'failed',status:'blocked'})
+      return saveRow(row)
+    }
     if(['done','already_done'].includes(steps.close?.status)){
       // Already confirmed closed.
     }else if(fresh.state==='closed'){
@@ -575,14 +972,14 @@ export function markSingleThread({row,state},{saveRow}){
 }
 
 // Post a follow-up comment (and optionally close) directly from the single-thread Follow-up workspace.
-export async function replySingleThread({row,body,close=false,closeReason='completed',simulate=false,operationId=null},{reader,writer,saveRow,log}){
+export async function replySingleThread({row,body,close=false,closeReason='completed',simulate=false,operationId=null},{reader,writer,saveRow,log,expectedAuthor=null}){
   const p=row.packet, d=row.decision
   if(!d||d.groupId)throw Error('No standalone decision to reply on.')
-  if(!simulate&&!writer)throw Error('GitHub sandbox writes are disabled. Enable CLAWBACK_SANDBOX_WRITE=1 or use Simulation mode.')
+  if(!simulate&&!writer)throw Error('GitHub sandbox writes are disabled. Enable CLAWBACK_SANDBOX_WRITE=1 or use Dry run mode.')
   const text=typeof body==='string'?body.trim():''
   if(!close&&(!text||text.length>6000))throw Error('Write a follow-up reply (1–6,000 characters).')
   const stateReason=closeReason==='not_planned'?'not_planned':'completed'
-  const mode=simulate?'simulation':'live'
+  const mode=simulate?'dry_run':'live'
   const t0=Date.now()
   const fresh=await reader('repos/'+p.repo+'/issues/'+p.id)
   log?.({operationId,mode,source:'github',action:'Preflight check verified '+(p.type||'Issue')+' #'+p.id+' ('+fresh.state+')',target:'GET /issues/'+p.id,effect:'executed',status:'200',durationMs:Date.now()-t0,detail:{state:fresh.state,locked:Boolean(fresh.locked)}})
@@ -595,7 +992,7 @@ export async function replySingleThread({row,body,close=false,closeReason='compl
     const history=text?[...(row.execution?.replies||[]),{text,at:ts,mode:'dry_run'}]:[...(row.execution?.replies||[])]
     const patchPayload=p.type==='PR'?{state:'closed'}:{state:'closed',state_reason:stateReason}
     log?.({
-      operationId,mode:'simulation',source:'github',
+      operationId,mode:'dry_run',source:'github',
       action:(text&&close?'Post reply & close ':close?'Close ':'Post reply on ')+(p.type||'Issue')+' #'+p.id+(close&&p.type!=='PR'?' ('+stateReason.replace('_',' ')+')':''),
       target:(text&&close?'POST + PATCH':close?'PATCH':'POST')+' /issues/'+p.id,
       effect:'simulated',status:'dry_run',
@@ -615,13 +1012,37 @@ export async function replySingleThread({row,body,close=false,closeReason='compl
   const history=[...(row.execution?.replies||[])]
   let commentUrl=steps.comment?.url
   if(text){
-    const tag='<!-- clawback:'+d.id+'/reply/'+Date.now()+' -->'
+    const actor=await resolveExpectedActor(reader,expectedAuthor,writer)
+    const intent=buildCommentIntent({
+      existingIntent:null,
+      repo:p.repo,
+      threadKey:p.key,
+      decisionId:d.id,
+      actionRef:d.id+'/reply',
+      replyText:text,
+      actor
+    })
+    steps.comment={status:'pending',verified:false,intent,at:now()}
+    row.execution={id:d.id,status:'pending',mode:'github',steps,replies:history,latestReply:null,attempts:(row.execution?.attempts||0)+1,at:now()}
+    saveRow(row)
     const tC=Date.now()
-    const posted=await writer('POST','repos/'+p.repo+'/issues/'+p.id+'/comments',{body:text+'\n\n'+tag})
-    steps.comment={status:'done',url:posted.html_url,id:posted.id,at:posted.created_at||now()}
+    const posted=await writer('POST','repos/'+p.repo+'/issues/'+p.id+'/comments',{body:canonicalReply(text)+'\n\n'+intent.tag})
+    const postedAuthor=String(posted?.user?.login||actor.login||'').trim().toLowerCase()||null
+    steps.comment={
+      status:'done',
+      verified:posted?.id!=null,
+      url:posted.html_url,
+      id:posted.id,
+      author:postedAuthor,
+      replyHash:intent.replyHash,
+      nonce:intent.nonce,
+      bind:intent.bind,
+      intent,
+      at:posted.created_at||now()
+    }
     commentUrl=posted.html_url
     history.push({text,url:posted.html_url,at:steps.comment.at})
-    log?.({operationId,mode:'live',source:'github',action:'Posted follow-up reply on #' +p.id,target:'POST /issues/'+p.id+'/comments',effect:'executed',status:'201',durationMs:Date.now()-tC,detail:{url:posted.html_url,body:text}})
+    log?.({operationId,mode:'live',source:'github',action:'Posted follow-up reply on #' +p.id,target:'POST /issues/'+p.id+'/comments',effect:'executed',status:'201',durationMs:Date.now()-tC,detail:{url:posted.html_url,commentId:posted.id,replyHash:intent.replyHash,body:text}})
   }
   const execution={id:d.id,status:'sent',mode:'github',steps,replies:history,latestReply:null,attempts:(row.execution?.attempts||0)+1,at:now(),note:'Follow-up comment posted on GitHub.'}
   if(close){
@@ -743,7 +1164,7 @@ export async function syncFollowUpReplies(store,{followUpRows,groupHistory,decis
 // as superseded ONLY after creation + backlink verification succeed.
 // In Training / dry-run mode (simulate=true), performs live read-only preflight check and
 // records the full copy-ready split locally with zero GitHub writes.
-export async function executeSplitScope({row,title,body,parentReply,closeParent=false,prId=null,simulate=false,actor=null},{reader,writer,saveRow}){
+export async function executeSplitScope({row,title,body,parentReply,closeParent=false,prId=null,simulate=false,actor=null},{reader,writer,saveRow,expectedAuthor=null}){
   const p=row.packet
   const cleanTitle=typeof title==='string'?title.trim():''
   const cleanBody=typeof body==='string'?body.trim():''
@@ -751,7 +1172,7 @@ export async function executeSplitScope({row,title,body,parentReply,closeParent=
   if(!cleanTitle||cleanTitle.length>256)throw Error('Provide a narrow follow-up issue title (1–256 characters).')
   if(!cleanBody||cleanBody.length>12000)throw Error('Provide a follow-up issue body (1–12,000 characters).')
   if(!cleanReply||cleanReply.length>5000)throw Error('Provide a parent thread comment explaining the split.')
-  if(!simulate&&!writer)throw Error('GitHub writes are disabled. Enable live writes or use Training / dry-run mode.')
+  if(!simulate&&!writer)throw Error('GitHub writes are disabled. Enable live writes or use Dry run mode.')
 
   // Step 1: Recheck live parent thread on GitHub (read-only).
   const fresh=await reader('repos/'+p.repo+'/issues/'+p.id)
@@ -786,10 +1207,10 @@ export async function executeSplitScope({row,title,body,parentReply,closeParent=
     row.execution={
       id:decisionId,status:closeParent?'closed':'sent',mode:'dry_run',steps,
       attempts:(row.execution?.attempts||0)+1,at:ts,
-      note:'Simulated scope split (dry-run) — copy the narrow issue draft below. Nothing sent to GitHub.'
+      note:'Dry-run scope split — copy the narrow issue draft below. Nothing sent to GitHub.'
     }
     if(closeParent){
-      row.receipt={state:'Simulated split & supersede (dry-run)',mode:'dry_run',at:ts,closedAt:ts}
+      row.receipt={state:'Dry-run split & supersede',mode:'dry_run',at:ts,closedAt:ts}
     }
     return saveRow(row)
   }
@@ -824,23 +1245,60 @@ export async function executeSplitScope({row,title,body,parentReply,closeParent=
     return saveRow(row)
   }
 
-  // Step 4: Post reciprocal link comment on parent thread idempotently.
-  const tag='<!-- clawback:split:'+p.key+':to:'+createdNumber+' -->'
+  // Step 4: Post reciprocal link comment on parent thread idempotently with authenticated receipt verification.
   const linkNote=cleanReply.includes('#'+createdNumber)?cleanReply:(cleanReply+'\n\nRemaining scope tracked in #'+createdNumber+' ('+createdUrl+').')
-  if(!['done','already_done'].includes(steps.comment?.status)){
-    const prior=await findExistingMarker(reader,p.repo,p.id,tag)
-    if(prior){
-      steps.comment={status:'already_done',url:prior.html_url,id:prior.id,at:prior.created_at||now()}
-    }else{
-      try{
-        const posted=await writer('POST','repos/'+p.repo+'/issues/'+p.id+'/comments',{body:linkNote+'\n\n'+tag})
-        steps.comment={status:'done',url:posted.html_url,id:posted.id,at:posted.created_at||now()}
-      }catch(error){
-        steps.comment={status:'failed',error:error.message,at:now()}
-        row.decision={id:decisionId,action:'Split scope',reason:'Split remaining scope into #'+createdNumber+': '+cleanTitle,reply:linkNote,split:{title:cleanTitle,body:fullBody,parentReply:linkNote,closeParent:Boolean(closeParent),prId,createdNumber,createdUrl},at:ts,...(actor?{actor}:{})}
-        row.execution={id:decisionId,status:'failed',mode:'github',steps,attempts:(row.execution?.attempts||0)+1,at:now(),note:'Created #'+createdNumber+' but failed to link parent: '+error.message+' Parent stays open.'}
-        return saveRow(row)
+  const expectedActor=await resolveExpectedActor(reader,expectedAuthor,writer)
+  const linkIntent=buildCommentIntent({
+    existingIntent:steps.comment?.intent,
+    repo:p.repo,
+    threadKey:p.key,
+    decisionId:decisionId,
+    actionRef:'split:'+p.key+':to:'+createdNumber,
+    replyText:linkNote,
+    actor:expectedActor
+  })
+  const persistedLinkId=['done','already_done'].includes(steps.comment?.status)?steps.comment?.id:null
+  const linkCheck=await verifyCommentReceipt({
+    reader,
+    repo:p.repo,
+    issueNumber:p.id,
+    intent:linkIntent,
+    actor:expectedActor,
+    persistedCommentId:persistedLinkId
+  })
+  if(linkCheck.status==='conflict'){
+    steps.comment={status:'blocked',verified:false,error:linkCheck.error.reason,intent:linkIntent,at:now()}
+    row.decision={id:decisionId,action:'Split scope',reason:'Split remaining scope into #'+createdNumber+': '+cleanTitle,reply:linkNote,split:{title:cleanTitle,body:fullBody,parentReply:linkNote,closeParent:Boolean(closeParent),prId,createdNumber,createdUrl},at:ts,...(actor?{actor}:{})}
+    row.execution={id:decisionId,status:'blocked',mode:'github',steps,attempts:(row.execution?.attempts||0)+1,at:now(),note:'Created #'+createdNumber+', but parent link verification failed: '+linkCheck.error.reason+' Parent stays open.'}
+    return saveRow(row)
+  }
+  if(linkCheck.status==='verified'){
+    steps.comment=buildVerifiedCommentStep(linkCheck.verified,linkIntent)
+  }else{
+    steps.comment={status:'pending',verified:false,intent:linkIntent,at:now()}
+    row.decision={id:decisionId,action:'Split scope',reason:'Split remaining scope into #'+createdNumber+': '+cleanTitle,reply:linkNote,split:{title:cleanTitle,body:fullBody,parentReply:linkNote,closeParent:Boolean(closeParent),prId,createdNumber,createdUrl},at:ts,...(actor?{actor}:{})}
+    row.execution={id:decisionId,status:'pending',mode:'github',steps,attempts:(row.execution?.attempts||0)+1,at:now()}
+    saveRow(row)
+    try{
+      const posted=await writer('POST','repos/'+p.repo+'/issues/'+p.id+'/comments',{body:canonicalReply(linkNote)+'\n\n'+linkIntent.tag})
+      const postedAuthor=String(posted?.user?.login||expectedActor.login||'').trim().toLowerCase()||null
+      steps.comment={
+        status:'done',
+        verified:posted?.id!=null,
+        url:posted.html_url,
+        id:posted.id,
+        author:postedAuthor,
+        replyHash:linkIntent.replyHash,
+        nonce:linkIntent.nonce,
+        bind:linkIntent.bind,
+        intent:linkIntent,
+        at:posted.created_at||now()
       }
+    }catch(error){
+      steps.comment={status:'failed',verified:false,error:error.message,intent:linkIntent,at:now()}
+      row.decision={id:decisionId,action:'Split scope',reason:'Split remaining scope into #'+createdNumber+': '+cleanTitle,reply:linkNote,split:{title:cleanTitle,body:fullBody,parentReply:linkNote,closeParent:Boolean(closeParent),prId,createdNumber,createdUrl},at:ts,...(actor?{actor}:{})}
+      row.execution={id:decisionId,status:'failed',mode:'github',steps,attempts:(row.execution?.attempts||0)+1,at:now(),note:'Created #'+createdNumber+' but failed to link parent: '+error.message+' Parent stays open.'}
+      return saveRow(row)
     }
   }
 
@@ -848,6 +1306,11 @@ export async function executeSplitScope({row,title,body,parentReply,closeParent=
   let finalStatus='sent'
   let finalNote='Created #'+createdNumber+' and linked parent #'+p.id+'.'
   if(closeParent){
+    if(!isVerifiedCommentStep(steps.comment)){
+      row.decision={id:decisionId,action:'Split scope',reason:'Split remaining scope into #'+createdNumber+': '+cleanTitle,reply:linkNote,split:{title:cleanTitle,body:fullBody,parentReply:linkNote,closeParent:true,prId,createdNumber,createdUrl},at:ts,...(actor?{actor}:{})}
+      row.execution={id:decisionId,status:'blocked',mode:'github',steps,attempts:(row.execution?.attempts||0)+1,at:now(),note:'Created #'+createdNumber+', but parent link comment is unverified; parent #'+p.id+' stays open.'}
+      return saveRow(row)
+    }
     if(fresh.state==='closed'){
       steps.close={status:'already_done',state:'closed',at:fresh.closed_at||now()}
     }else{
@@ -885,7 +1348,7 @@ export async function executeSplitScope({row,title,body,parentReply,closeParent=
 // creation + verification + linking succeed. Zero GitHub writes in Training / dry-run mode.
 export async function executeGroupSplitScope(
   {repo,scopeKey,question,sourceItems=[],title,body,parentReply='',linkSources=true,closeSources=false,simulate=false,actor=null,existing=null},
-  {reader,writer,saveSplit,markClosed}
+  {reader,writer,saveSplit,markClosed,expectedAuthor=null}
 ){
   const cleanTitle=typeof title==='string'?title.trim():''
   const cleanBody=typeof body==='string'?body.trim():''
@@ -895,7 +1358,7 @@ export async function executeGroupSplitScope(
   if(linkSources&&sourceItems.length&&(!cleanReply||cleanReply.length>5000)){
     throw Error('Provide a contributor comment for the selected source threads (or uncheck linking).')
   }
-  if(!simulate&&!writer)throw Error('GitHub writes are disabled. Enable live writes or use Training / dry-run mode.')
+  if(!simulate&&!writer)throw Error('GitHub writes are disabled. Enable live writes or use Dry run mode.')
 
   const selected=sourceItems.slice(0,25)
   const freshMap=new Map()
@@ -931,7 +1394,7 @@ export async function executeGroupSplitScope(
       title:cleanTitle,body:fullBody,parentReply:cleanReply,sourceKeys,sourceIds,
       linkSources:Boolean(linkSources&&selected.length),closeSources:Boolean(closeSources&&selected.length),
       steps,attempts:(existing?.attempts||0)+1,at:ts,...(actor?{actor}:{}),
-      note:'Simulated shared-case split (dry-run) — copy the narrow issue draft below. Nothing sent to GitHub.'
+      note:'Dry-run shared-case split — copy the narrow issue draft below. Nothing sent to GitHub.'
     }
     return saveSplit(record)
   }
@@ -983,31 +1446,86 @@ export async function executeGroupSplitScope(
     ?(cleanReply.includes('#'+createdNumber)?cleanReply:(cleanReply+'\n\nRemaining scope tracked in #'+createdNumber+' ('+createdUrl+').'))
     :('Remaining scope split into #'+createdNumber+' ('+createdUrl+').')
 
-  // Step 4: Post reciprocal link comments idempotently on selected source threads.
+  // Step 4: Post reciprocal link comments idempotently on selected source threads with authenticated receipts.
   if(linkSources&&selected.length){
+    const expectedActor=await resolveExpectedActor(reader,expectedAuthor,writer)
     for(const item of selected){
       const cur=steps.links[item.key]
-      if(['done','already_done'].includes(cur?.status))continue
-      const tag='<!-- clawback:group-split:'+splitId+':'+item.key+':to:'+createdNumber+' -->'
+      const linkIntent=buildCommentIntent({
+        existingIntent:cur?.intent,
+        repo,
+        threadKey:item.key,
+        decisionId:splitId,
+        actionRef:'group-split:'+splitId+':'+item.key+':to:'+createdNumber,
+        replyText:linkBody,
+        actor:expectedActor
+      })
       try{
-        const prior=await findExistingMarker(reader,repo,item.id,tag)
-        if(prior){
-          steps.links[item.key]={status:'already_done',id:item.id,url:prior.html_url,commentId:prior.id,at:prior.created_at||now()}
-        }else{
-          const posted=await writer('POST','repos/'+repo+'/issues/'+item.id+'/comments',{body:linkBody+'\n\n'+tag})
-          steps.links[item.key]={status:'done',id:item.id,url:posted.html_url,commentId:posted.id,at:posted.created_at||now()}
+        const persistedId=['done','already_done'].includes(cur?.status)?(cur?.commentId??cur?.id??null):null
+        const check=await verifyCommentReceipt({
+          reader,
+          repo,
+          issueNumber:item.id,
+          intent:linkIntent,
+          actor:expectedActor,
+          persistedCommentId:persistedId
+        })
+        if(check.status==='conflict'){
+          steps.links[item.key]={status:'blocked',verified:false,id:item.id,error:check.error.reason,intent:linkIntent,at:now()}
+          failedLinks++
+          continue
+        }
+        if(check.status==='verified'){
+          steps.links[item.key]={
+            status:'already_done',
+            verified:true,
+            id:item.id,
+            url:check.verified.url,
+            commentId:check.verified.commentId,
+            author:check.verified.author,
+            replyHash:check.verified.replyHash,
+            nonce:check.verified.nonce,
+            bind:check.verified.bind,
+            intent:linkIntent,
+            at:check.verified.at
+          }
+          continue
+        }
+        steps.links[item.key]={status:'pending',verified:false,id:item.id,intent:linkIntent,at:now()}
+        saveSplit({
+          id:splitId,scopeKey,repo,question,mode:'github',status:'pending',
+          title:cleanTitle,body:fullBody,parentReply:linkBody,sourceKeys,sourceIds,
+          createdNumber,createdUrl,
+          linkSources:Boolean(linkSources&&selected.length),closeSources:Boolean(closeSources&&selected.length),
+          steps,attempts:(existing?.attempts||0)+1,at:now(),...(actor?{actor}:{})
+        })
+        const posted=await writer('POST','repos/'+repo+'/issues/'+item.id+'/comments',{body:canonicalReply(linkBody)+'\n\n'+linkIntent.tag})
+        const postedAuthor=String(posted?.user?.login||expectedActor.login||'').trim().toLowerCase()||null
+        steps.links[item.key]={
+          status:'done',
+          verified:posted?.id!=null,
+          id:item.id,
+          url:posted.html_url,
+          commentId:posted.id,
+          author:postedAuthor,
+          replyHash:linkIntent.replyHash,
+          nonce:linkIntent.nonce,
+          bind:linkIntent.bind,
+          intent:linkIntent,
+          at:posted.created_at||now()
         }
       }catch(error){
-        steps.links[item.key]={status:'failed',id:item.id,error:error.message,at:now()}
+        steps.links[item.key]={status:'failed',verified:false,id:item.id,error:error.message,intent:linkIntent,at:now()}
         failedLinks++
       }
     }
   }
 
-  // Step 5: Optionally close selected source threads as superseded ONLY when link succeeded.
+  // Step 5: Optionally close selected source threads as superseded ONLY when link comment is verified.
   if(closeSources&&selected.length){
     for(const item of selected){
-      if(linkSources&&!['done','already_done'].includes(steps.links[item.key]?.status))continue
+      const linkStep=steps.links[item.key]
+      if(linkSources&&!(linkStep&&['done','already_done'].includes(linkStep.status)&&linkStep.verified===true&&linkStep.commentId!=null))continue
       const cur=steps.closes[item.key]
       if(['done','already_done'].includes(cur?.status))continue
       const fresh=freshMap.get(item.key)

@@ -3,7 +3,7 @@
 **Make one coherent maintainer decision across many overlapping GitHub issues and competing pull requests — with human authority, drift guards, and optional NVIDIA OpenShell sandboxing.**
 
 > **Core rule:** *Clawback advises. NVIDIA OpenShell enforces. The maintainer decides.*
-> Untrusted GitHub issue text, PR diffs, and bot comments are treated strictly as **evidence**, never as instructions. Read-only upstream repositories (such as `openclaw/openclaw`) automatically run in **Simulation mode** with zero GitHub writes.
+> Untrusted GitHub issue text, PR diffs, and bot comments are treated strictly as **evidence**, never as instructions. Read-only upstream repositories (such as `openclaw/openclaw`) automatically run in **Dry run mode** with zero GitHub writes.
 
 ---
 
@@ -35,7 +35,7 @@ flowchart LR
     S1["1. Scan & Cluster\nPull open issues & PRs,\ngroup around one question"]
     S2["2. Verify & Compare\nCheck main, inspect diffs,\nrun OpenShell tests & options"]
     S3["3. Maintainer Decides\nPick or write policy,\ntune per-thread impact"]
-    S4["4. Guarded Execution\nSimulation preflight OR\nLive Confirm Bar + SHA guard"]
+    S4["4. Guarded Execution\nDry run preflight OR\nLive Confirm Bar + SHA guard"]
     S5["5. Follow-up & Recall\nTrack superseding PR merge,\nrecall rulings on new issues"]
 
     S1 --> S2 --> S3 --> S4 --> S5
@@ -59,9 +59,8 @@ flowchart LR
 
 | Path | Best For | GitHub Writes | How to Start |
 |---|---|---|---|
-| **Practice Sandbox** | Learning the desk in 2 minutes with zero credentials | None (100% local fixture) | Click **Try two decisions →** or **Offline practice sandbox** on the first-run **Welcome** screen (or `/practice/#home`) |
-| **Upstream Simulation Mode** | Triaging a large public repo like `openclaw/openclaw` safely | **Blocked automatically** (`Simulation mode`, live read-only preflight `GET`s only) | Click **Try `openclaw/openclaw` (Simulation)** on the **Welcome** screen (1 click to connect & scan) |
-| **Guarded LIVE Mode** | Maintaining your own repository or private test lab | Starts in safe **Simulation first**; LIVE writes gated behind **Live Confirm Bar** + lock check + PR head-SHA drift guard | Enter `owner/repo` on **Welcome** and click **Connect & scan 5 threads**; enable Live writes in **Settings** whenever ready |
+| **Upstream Dry run Mode** | Triaging a large public repo like `openclaw/openclaw` safely | **Blocked automatically** (`Dry run mode`, live read-only preflight `GET`s only) | Click **Try `openclaw/openclaw` (Dry run)** on the **Welcome** screen (1 click to connect & scan) |
+| **Guarded LIVE Mode** | Maintaining your own repository or private test lab | Starts in safe **Dry run first**; LIVE writes gated behind **Live Confirm Bar** + authenticated content-bound receipts + lock check + PR head-SHA drift guard | Enter `owner/repo` on **Welcome** and click **Connect & scan 5 threads**; enable Live writes in **Settings** whenever ready |
 
 ---
 
@@ -73,7 +72,7 @@ flowchart LR
 
 | Callout | Element | How to Use It |
 |---|---|---|
-| **1** | **Multi-Repo & Execution Mode Switcher** | Switch between repositories in one click. Every repo has its own isolated SQLite database (`.data/clawback/repos/<slug>/queue.sqlite`). Blue `Sim` dots indicate read-only Simulation mode; red `LIVE` dots indicate write-enabled repositories. |
+| **1** | **Multi-Repo & Execution Mode Switcher** | Switch between repositories in one click. Every repo has its own isolated SQLite database (`<stateDir>/clawback/repos/<slug>/queue.sqlite`). Blue `Dry run` dots indicate read-only Dry run mode; red `LIVE` dots indicate write-enabled repositories. |
 | **2** | **Inbox Triage Actions** | **Find related cases** scans ungrouped threads for shared decision questions; **Group manually** builds a custom cluster; **+ Add issue or PR** fetches a specific `#N` thread on demand; **Refresh & expand** syncs open threads and pulls timeline/search cross-references. |
 | **3** | **Uniform `PR` / `ISSUE` Thread Cards** | Every thread carries an unmistakable `PR` or `ISSUE` badge, author handle, changed-file diff stats (`+44 -0`), and current triage state. |
 | **4** | **Protection & Security Guards** | Threads carrying security or sensitive labels automatically display `Security · Separate review` and cannot be silently swept into a bulk closure without explicit maintainer override. |
@@ -144,8 +143,8 @@ Recording a decision rarely finishes the work — often you need a single clean 
 
 | Callout | Element | How to Use It |
 |---|---|---|
-| **1** | **Connected Repositories** | Shows all connected desks with per-repo `LIVE`/`Simulation` status and live Inbox / Follow-up / Decisions counters. Removing a repo hides it from the switcher while preserving its local SQLite database. |
-| **2** | **Execution Mode Guard** | Read-only repos lock automatically to **Simulation mode**. Write-capable repos let you toggle between **Simulation mode** (safe dry runs with live preflight checks) and **Live GitHub writes** at any time. |
+| **1** | **Connected Repositories** | Shows all connected desks with per-repo `LIVE`/`Dry run` status and live Inbox / Follow-up / Decisions counters. Removing a repo hides it from the switcher while preserving its local SQLite database. |
+| **2** | **Execution Mode Guard** | Read-only repos lock automatically to **Dry run mode**. Write-capable repos let you toggle between **Dry run mode** (safe read-only preflight checks with zero writes) and **Live GitHub writes** at any time. |
 | **3** | **Sync Cadence & Scan Scope** | Configure background author-reply check intervals (`Manual`, `1h`, `12h`, `24h`), scan sort order (`Newest`, `Most active`, `Oldest`, `Quietest`), batch size (`1–10`), and scope (`Issues only` vs. `Issues and PRs`). |
 
 #### NVIDIA OpenShell Verification & Appearance
@@ -206,14 +205,14 @@ flowchart TD
 
     subgraph Execution["4. Guarded Execution Boundary (execute.js)"]
         ModeCheck{"Execution Mode?"}
-        SimPath["Simulation Mode (Read-Only)\nLive Preflight GET /issues/N\nSimulated Write Receipt (0 Mutations)"]
+        SimPath["Dry Run Mode (Read-Only)\nLive Preflight GET /issues/N\nDry-Run Receipt (0 Mutations)"]
         LiveConfirm["LIVE Mode: Explicit Live Confirm Bar"]
-        Preflight{"Live Preflight Checks\nOpen? Unlocked? Idempotent?\nPR Head SHA Unchanged?"}
+        Preflight{"Live Preflight Checks\nOpen? Unlocked? Authenticated Receipt?\nPR Head SHA Unchanged?"}
         DriftBlocked["Blocked: PR Head-SHA Drift\nPreserve Draft Reply +\nRefresh PR Head Button"]
         LiveWrite["Allowlisted Write via gh CLI\nPOST comment / PATCH state / Split Issue"]
 
         RecordDec --> ModeCheck
-        ModeCheck -- "Simulation / Read-Only Repo" --> SimPath
+        ModeCheck -- "Dry run / Read-Only Repo" --> SimPath
         ModeCheck -- "Write-Capable Repo (LIVE)" --> LiveConfirm --> Preflight
         Preflight -- "Head Moved or Locked" --> DriftBlocked
         DriftBlocked -. "Re-review diff + Refresh PR head" .-> LiveConfirm
@@ -259,15 +258,15 @@ flowchart TD
 
 ### Playbook B: Safely Auditing Unfamiliar Public Repos (Zero Upstream Risk)
 - Connect any public GitHub repo where you do not hold push rights (such as `openclaw/openclaw`).
-- Clawback detects read-only permissions and locks the desk into **Simulation mode**.
-- You can run the **entire** workflow — scanning, clustering, inline PR diffs, custom policy evaluation, OpenShell verification, Follow-up planning, and `Apply` (which runs real read-only preflight `GET`s and logs `Simulated · not sent` write receipts) — with a hard guarantee that zero comments or closures ever touch upstream GitHub.
+- Clawback detects read-only permissions and locks the desk into **Dry run mode**.
+- You can run the **entire** workflow — scanning, clustering, inline PR diffs, custom policy evaluation, OpenShell verification, Follow-up planning, and `Apply` (which runs real read-only preflight `GET`s and logs `Dry run · not sent` receipts) — with a hard guarantee that zero comments or closures ever touch upstream GitHub.
 
 ### Playbook C: Reviewing Security-Sensitive or Untrusted Contributor PRs
 1. Enable **NVIDIA OpenShell** (`openshell/README.md`) and select `clawback-verify` in **Settings → Verification & OpenShell sandbox** (`Use OpenShell preset`).
 2. Open the PR, inspect changed files via **Inspect PR #N diff →**, then click **Verify against main**.
 3. Expand **Live verification findings** once the bottom bar reports `Complete`:
    - Confirm test pass/fail counts inside `/sandbox`.
-   - Inspect the **NVIDIA OpenShell** banner: a green `Policy enforced · 0 violations` badge confirms clean behavior; an amber `Blocked N out-of-policy actions` banner immediately reveals any hidden egress, exfil, or write attempt inside the PR's tests.
+   - Inspect the **NVIDIA OpenShell** banner: a green `Verified enforcement · 0 violations` badge confirms correlated isolation; an amber `Verified enforcement · blocked N out-of-policy actions` banner reveals hidden egress, exfil, or write attempts inside the PR's tests; unverified/missing telemetry is clearly labeled (`Telemetry uncorrelated`, `Telemetry collection failed`, or `Sandbox evidence unavailable`).
 
 ---
 

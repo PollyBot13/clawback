@@ -3,7 +3,7 @@ import {defaultModel,defaultReviewAgent,defaultVerifyAgent,discoverModels as dis
 import {buildCustomThemeCss,importTweakcnTheme} from './custom-theme.js'
 import {adviseCase,adviseThread,draftGroupSplit,draftSplit,draftThread as draftSingleThread,filterExpandedCluster,fingerprint} from './deliberation.js'
 import {executeGroupSplitScope,executeSingleThread,executeSplitScope,markSingleThread,reopenSingleThread,replySingleThread,syncFollowUpReplies} from './execute.js'
-import {collectOpenShellTelemetry,OPENSHELL_VERIFY_PRESET} from './openshell.js'
+import {collectOpenShellTelemetry,createVerificationExecutionId,OPENSHELL_VERIFY_PRESET,prepareOpenShellVerification} from './openshell.js'
 import {practiceRows} from './practice.js'
 import {exampleRows} from './example.js'
 import {normalizeRepoRef,privateWriter,repoReader,verifyRepoAccess} from './private.js'
@@ -153,7 +153,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
   function logEvent(entry){
     if(example||!store.appendLog)return null
     try{
-      return store.appendLog({mode:isTrainingMode()?'simulation':'live',...entry})
+      return store.appendLog({mode:isTrainingMode()?'dry_run':'live',...entry})
     }catch{return null}
   }
   const getLogs=(opts={})=>store.listLogs?store.listLogs(opts):[]
@@ -204,6 +204,8 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       defaultVerificationPrompt:DEFAULT_VERIFICATION_PROMPT,
       verificationAgent,
       defaultVerifyAgent:effectiveDefaultVerify,
+      openshellSandbox:readSetting('openshellSandbox',''),
+      requireOpenShell:Boolean(readSetting('requireOpenShell',false)),
       openshellVerifyPreset:OPENSHELL_VERIFY_PRESET,
       replySyncIntervalHours,
       lastReplySyncAt:readSetting('lastReplySyncAt',null),
@@ -263,6 +265,19 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       const fallbackVerify=readSetting('reviewAgent','')||defaultVerifyAgent
       logEvent({source:'database',action:rawAgent?'Routed verification runs to agent '+rawAgent:'Reset verification agent to default ('+fallbackVerify+')',target:rawAgent||fallbackVerify,effect:'executed',status:'ok'})
     }
+    if(patch.openshellSandbox!==undefined){
+      const rawSb=typeof patch.openshellSandbox==='string'?patch.openshellSandbox.trim():''
+      if(rawSb&&!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(rawSb)){
+        throw Error('OpenShell sandbox name must use letters, digits, dots, hyphens, or underscores (1–64 chars).')
+      }
+      writeSetting('openshellSandbox',rawSb)
+      logEvent({source:'database',action:rawSb?'Bound verification telemetry to OpenShell sandbox '+rawSb:'Cleared explicit OpenShell sandbox binding',target:rawSb||'openshell',effect:'executed',status:'ok'})
+    }
+    if(patch.requireOpenShell!==undefined){
+      const req=Boolean(patch.requireOpenShell)
+      writeSetting('requireOpenShell',req)
+      logEvent({source:'database',action:req?'Enabled fail-closed OpenShell sandbox requirement for verification':'Disabled mandatory OpenShell sandbox requirement',target:'openshell',effect:'executed',status:'ok'})
+    }
     if(patch.replySyncIntervalHours!==undefined){
       const hours=Number(patch.replySyncIntervalHours)
       if(!VALID_SYNC_HOURS.has(hours))throw Error('Choose a valid reply check interval (manual, 1h, 6h, 12h, or 24h).')
@@ -271,7 +286,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     if(patch.dryRun!==undefined){
       const connected=getConnectedRepo()
       if(!patch.dryRun&&connected&&!connected.permissions?.push){
-        throw Error('Training / dry-run mode is required for read-only repository '+connected.repo+'.')
+        throw Error('Dry run mode is required for read-only repository '+connected.repo+'.')
       }
       writeSetting('dryRun',Boolean(patch.dryRun))
     }
@@ -579,7 +594,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
   const execDeps=(override={})=>{
     const simulate=override.simulate!==undefined?Boolean(override.simulate):isTrainingMode()
     const writer=simulate?null:(override.writer!==undefined?override.writer:effectiveWriter())
-    return {reader:override.reader||activeReader,writer,simulate,markClosed,clearClosed,log:logEvent}
+    return {reader:override.reader||activeReader,writer,simulate,markClosed,clearClosed,log:logEvent,expectedAuthor:override.expectedAuthor||null}
   }
   const prepareCase=async(input,options={})=>{
     const model=await resolveActiveModel(options.model,{useMock:Boolean(options.run),signal:options.signal})
@@ -661,7 +676,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const simulate=override?.simulate!==undefined?Boolean(override.simulate):isTrainingMode()
     const writer=simulate?null:(override?.writer!==undefined?override.writer:effectiveWriter())
     const opId=input.operationId||('op_'+Date.now().toString(36).slice(-5))
-    return executeSingleThread({row:current(input),close:input.close,closeReason:input.closeReason,dryRun:!!input.dryRun,simulate,operationId:opId},{reader:override?.reader||activeReader,writer,saveRow:update,log:logEvent})
+    return executeSingleThread({row:current(input),close:input.close,closeReason:input.closeReason,dryRun:!!input.dryRun,simulate,operationId:opId},{reader:override?.reader||activeReader,writer,saveRow:update,log:logEvent,expectedAuthor:override?.expectedAuthor||null})
   }
   const reopenThread=(input,override)=>{
     const simulate=override?.simulate!==undefined?Boolean(override.simulate):isTrainingMode()
@@ -735,7 +750,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const writer=simulate?null:(override?.writer!==undefined?override.writer:effectiveWriter())
     return executeSplitScope(
       {row,title:input.title,body:input.body,parentReply:input.parentReply,closeParent:Boolean(input.closeParent),prId:input.prId?Number(input.prId):null,simulate,actor:resolvedActor},
-      {reader:override?.reader||activeReader,writer,saveRow:update}
+      {reader:override?.reader||activeReader,writer,saveRow:update,expectedAuthor:override?.expectedAuthor||null}
     )
   }
   function resolveSharedScope(input){
@@ -844,7 +859,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
         linkSources:input.linkSources!==false,closeSources:Boolean(input.closeSources),
         simulate,actor:resolvedActor,existing
       },
-      {reader:override?.reader||activeReader,writer,saveSplit,markClosed}
+      {reader:override?.reader||activeReader,writer,saveSplit,markClosed,expectedAuthor:override?.expectedAuthor||null}
     )
   }
   function saveHydratedPackets(repo,packets){
@@ -1173,7 +1188,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     return {...record,url,existing:false}
   }
   async function openPrSession(input,{seedFn=seedReviewSession,chatBase='',signal}={}){
-    if(example)throw Error('PR handoff sessions are available on live or Simulation repositories.')
+    if(example)throw Error('PR handoff sessions are available on live or dry-run repositories.')
     const kind=input?.kind==='thread'?'thread':'decision'
     const targetId=kind==='thread'?String(input.key||''):String(input.id||'')
     if(!targetId)throw Error('Missing target for PR handoff.')
@@ -1243,7 +1258,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     return {...record,url,existing:false}
   }
   async function openVerifySession(input,{seedFn=seedReviewSession,chatBase='',signal}={}){
-    if(example)throw Error('Live verification sessions are available on live or Simulation repositories.')
+    if(example)throw Error('Live verification sessions are available on live or dry-run repositories.')
     const kind=input?.kind==='thread'?'thread':'group'
     const targetId=kind==='thread'?String(input.key||''):String(input.id||'')
     if(!targetId)throw Error('Missing target for main verification.')
@@ -1309,8 +1324,8 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     logEvent({source:'session',action:'Seeded main verification session ('+kind+' '+targetId+')',target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url}})
     return {...record,url,existing:false}
   }
-  async function verifyAgainstMain(input,{verifyFn=runVerifyTurn,collectSandbox=collectOpenShellTelemetry,run,reader:overrideReader,chatBase='',progress=()=>{},signal}={}){
-    if(example)throw Error('Background main verification is available on live or Simulation repositories.')
+  async function verifyAgainstMain(input,{verifyFn=runVerifyTurn,prepareSandbox=prepareOpenShellVerification,collectSandbox=collectOpenShellTelemetry,run,reader:overrideReader,chatBase='',progress=()=>{},signal}={}){
+    if(example)throw Error('Background main verification is available on live or dry-run repositories.')
     const kind=input?.kind==='thread'?'thread':'group'
     const targetId=kind==='thread'?String(input.key||''):String(input.id||'')
     if(!targetId)throw Error('Missing target for main verification.')
@@ -1377,6 +1392,36 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const reviewAgent=activeReviewAgent()
     const verifyAgent=activeVerifyAgent()
     const sessionKey='agent:'+verifyAgent+':clawback-verify-'+slug
+    const configuredSandbox=typeof input?.sandboxName==='string'&&input.sandboxName.trim()
+      ?input.sandboxName.trim()
+      :readSetting('openshellSandbox','')
+    const requireSandbox=input?.requireSandbox!==undefined
+      ?Boolean(input.requireSandbox)
+      :Boolean(readSetting('requireOpenShell',false))
+    const shouldCheckSandbox=verifyFn===runVerifyTurn||prepareSandbox!==prepareOpenShellVerification||collectSandbox!==collectOpenShellTelemetry||requireSandbox
+
+    // Resolve and bind the intended OpenShell sandbox + unpredictable execution ID BEFORE running verification.
+    // Fails closed before execution when requireSandbox=true and isolation cannot be established.
+    const executionId=createVerificationExecutionId()
+    let prep=null
+    if(shouldCheckSandbox){
+      prep=await Promise.resolve(prepareSandbox({
+        sandboxName:configuredSandbox,
+        required:requireSandbox,
+        executionId,
+        agentId:verifyAgent,
+        signal
+      }))
+    }
+    const boundSandbox=prep?.sandboxName||configuredSandbox||null
+    const startedAtMs=prep?.startedAtMs||Date.now()
+    const briefWithCorrelation=[
+      ...briefLines,
+      '',
+      'Verification execution ID: '+executionId,
+      ...(boundSandbox?['Bound OpenShell sandbox: '+boundSandbox]:[])
+    ]
+
     const t0=Date.now()
     const explicitSettingModel=readSetting('inferenceModel','')
     const verifyModel=(verifyAgent!==reviewAgent&&!explicitSettingModel&&!input?.model)
@@ -1384,17 +1429,72 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       :await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
     const adviceModel=await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
     progress('Running OpenClaw verification against '+(mainCheck?.defaultBranch||'main')+(verifyAgent!==reviewAgent?' via '+verifyAgent:''))
-    const verified=await verifyFn({sessionKey,brief:briefLines.join('\n'),model:verifyModel,signal})
+    const verified=await verifyFn({sessionKey,brief:briefWithCorrelation.join('\n'),model:verifyModel,executionId,sandboxName:boundSandbox,signal})
     const elapsedSec=Math.max(20,Math.ceil((Date.now()-t0)/1000)+15)
-    const sandbox=(verifyFn===runVerifyTurn||collectSandbox!==collectOpenShellTelemetry)
-      ?await Promise.resolve(collectSandbox({since:elapsedSec+'s',agentId:verifyAgent,signal})).catch(()=>null)
-      :null
+    let sandbox=null
+    if(shouldCheckSandbox){
+      if(prep&&prep.ok===false&&collectSandbox===collectOpenShellTelemetry){
+        sandbox={
+          backend:'openshell',
+          state:prep.state||'evidence_unavailable',
+          verified:false,
+          reason:prep.reason||'OpenShell sandbox was not available before verification.',
+          sandboxName:prep.sandboxName||null,
+          phase:prep.phase||null,
+          executionId,
+          policyHash:null,
+          allowedCount:0,
+          blockedCount:0,
+          blockedEvents:[],
+          ocsfEventCount:0,
+          executionCorrelated:false,
+          ...(Array.isArray(prep.candidates)&&prep.candidates.length?{candidates:prep.candidates}:{}),
+          capturedAt:now()
+        }
+      }else{
+        sandbox=await Promise.resolve(collectSandbox({
+          since:elapsedSec+'s',
+          sandboxName:boundSandbox||'',
+          executionId,
+          sessionKey:verified.sessionKey||sessionKey,
+          startedAtMs,
+          agentId:verifyAgent,
+          signal
+        })).catch(err=>({
+          backend:'openshell',
+          state:'collection_failed',
+          verified:false,
+          reason:'OpenShell telemetry collection threw: '+(err?.message||'unknown error'),
+          sandboxName:boundSandbox,
+          phase:prep?.phase||null,
+          executionId,
+          policyHash:null,
+          allowedCount:0,
+          blockedCount:0,
+          blockedEvents:[],
+          ocsfEventCount:0,
+          executionCorrelated:false,
+          capturedAt:now()
+        }))
+      }
+    }
     const savedMap=readSetting('verifySessions',{})
-    const sessionRecord={sessionKey:verified.sessionKey||sessionKey,sessionId:verified.sessionId||null,seededAt:verified.verifiedAt||now(),...(sandbox?{sandbox}:{})}
+    const sessionRecord={sessionKey:verified.sessionKey||sessionKey,sessionId:verified.sessionId||null,executionId,seededAt:verified.verifiedAt||now(),...(sandbox?{sandbox}:{})}
     writeSetting('verifySessions',{...savedMap,[mapKey]:sessionRecord})
     const sessionUrl=chatBase?chatBase+'?session='+encodeURIComponent(sessionRecord.sessionKey):''
-    const blockedNote=sandbox?.blockedCount?(' · OpenShell blocked '+sandbox.blockedCount+' policy violation'+(sandbox.blockedCount===1?'':'s')):(sandbox?.backend==='openshell'?' · OpenShell enforced':'')
-    logEvent({source:'session',action:'Verified '+label+' against main'+blockedNote,target:sessionRecord.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:sessionRecord.sessionKey,url:sessionUrl,summary:verified.summary,...(sandbox?{sandbox}:{})}})
+    const sandboxState=sandbox?.state||(sandbox?.verified?'verified_enforcement':null)
+    const blockedNote=sandbox?.backend!=='openshell'
+      ?''
+      :sandboxState==='verified_enforcement'
+        ?(sandbox.blockedCount
+          ?(' · OpenShell verified · blocked '+sandbox.blockedCount+' policy violation'+(sandbox.blockedCount===1?'':'s'))
+          :' · OpenShell verified')
+        :sandboxState==='uncorrelated_telemetry'
+          ?' · OpenShell telemetry uncorrelated'
+          :sandboxState==='collection_failed'
+            ?' · OpenShell telemetry collection failed'
+            :' · OpenShell evidence unavailable'
+    logEvent({source:'session',action:'Verified '+label+' against main'+blockedNote,target:sessionRecord.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:sessionRecord.sessionKey,executionId,url:sessionUrl,summary:verified.summary,...(sandbox?{sandbox}:{})}})
 
     progress('Updating closure plan with verification findings')
     let advice
@@ -1416,7 +1516,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     }
   }
   async function linkDecisionPr(input,override={}){
-    if(example)throw Error('PR linking is available on live or Simulation repositories.')
+    if(example)throw Error('PR linking is available on live or dry-run repositories.')
     const id=Number(input?.id)
     const state=list()
     const entry=state.groupHistory.find(e=>e.id===id)
@@ -1542,7 +1642,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     return {meta:meta||{},changed}
   }
   async function refreshDecisionItemHead(input,override={}){
-    if(example)throw Error('PR head refresh is available on live or Simulation repositories.')
+    if(example)throw Error('PR head refresh is available on live or dry-run repositories.')
     const id=Number(input?.id)
     const key=String(input?.key||'')
     if(!Number.isSafeInteger(id)||id<1||!key)throw Error('Specify decision id and PR key.')

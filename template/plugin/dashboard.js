@@ -88,13 +88,13 @@ export function counters(s){
     btn.type='button'
     btn.setAttribute('aria-expanded','false')
     el(btn,'span','','dot')
-    btn.append((isLive?'LIVE':'Simulation')+(repo?' · '+repo:'')+' ▾')
+    btn.append((isLive?'LIVE':'Dry run')+(repo?' · '+repo:'')+' ▾')
     const pop=el(mode,'div',null,'mode-popover')
     pop.hidden=true
-    el(pop,'strong',isLive?'Live GitHub writes enabled':'Simulation mode (read-only GitHub)')
+    el(pop,'strong',isLive?'Live GitHub writes enabled':'Dry run mode (read-only GitHub)')
     el(pop,'p',isLive
       ?'Actions post comments and close issues/PRs live on '+(repo||'GitHub')+'. Closures ask for confirmation before sending.'
-      :'GitHub reads & preflight checks run live against '+(repo||'GitHub')+'; writes are simulated locally and recorded in Activity log.')
+      :'GitHub reads & preflight checks run live against '+(repo||'GitHub')+'; writes are recorded locally as dry runs in Activity log.')
     el(pop,'p','AI model: '+(s.settings?.model||'Automatic (OpenClaw default/utility)'),'note')
     if(!s.pinned&&repoList.length){
       const rSec=el(pop,'div',null,'repo-switcher')
@@ -108,7 +108,7 @@ export function counters(s){
         el(opt,'span','','dot '+(r.liveWrite?'dot-live':'dot-sim'))
         const body=el(opt,'span',null,'repo-opt-body')
         el(body,'strong',r.repo)
-        const sub=[r.liveWrite?'LIVE':'Sim',r.inboxCount?r.inboxCount+' inbox':'0 inbox',r.followUpCount?r.followUpCount+' follow-up':''].filter(Boolean).join(' · ')
+        const sub=[r.liveWrite?'LIVE':'Dry run',r.inboxCount?r.inboxCount+' inbox':'0 inbox',r.followUpCount?r.followUpCount+' follow-up':''].filter(Boolean).join(' · ')
         el(body,'span',sub,'repo-opt-sub')
         el(opt,'span',r.active?'✓':'','repo-opt-check')
         opt.onclick=async()=>{
@@ -568,7 +568,7 @@ function renderGroupSplits(host,s,{kind,id,group,decisionId=null,toggleBtn=null,
       const box=el(listWrap,'div',null,'split-record-box')
       const head=el(box,'div',null,'advice-card-head')
       el(head,'h3',rec.createdNumber?'Split issue #'+rec.createdNumber+' · '+rec.title:'Split draft · '+rec.title)
-      el(head,'span',rec.mode==='dry_run'?'Simulated (dry-run)':rec.status==='failed'?'Needs retry':'Created on GitHub','saved-outcome')
+      el(head,'span',rec.mode==='dry_run'?'Dry run':rec.status==='failed'?'Needs retry':'Created on GitHub','saved-outcome')
       if(rec.note)el(box,'p',rec.note,rec.status==='failed'?'guard':'note')
       if(rec.sourceIds?.length)el(box,'p','Linked threads: '+rec.sourceIds.map(n=>'#'+n).join(', '),'note')
       const acts=el(box,'div',null,'advice-card-actions')
@@ -649,7 +649,7 @@ function renderGroupSplits(host,s,{kind,id,group,decisionId=null,toggleBtn=null,
 
   const splitConfirmHost=el(drawer,'div')
   const footerBar=el(drawer,'div',null,'advice-card-actions')
-  const submitLabel=liveWrite?'Create follow-up issue':'Simulate split (dry-run)'
+  const submitLabel=liveWrite?'Create follow-up issue':'Dry run split'
   const executeSplit=async()=>{
     splitConfirmHost.replaceChildren()
     const res=await request('/case/split',{

@@ -29,8 +29,7 @@
       "portalPort": {
         "type": "integer",
         "minimum": 1024,
-        "maximum": 65535,
-        "default": 4318
+        "maximum": 65535
       },
       "controlUrl": {
         "type": "string",

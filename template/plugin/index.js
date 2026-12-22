@@ -111,7 +111,7 @@ export default {
           })
           console.log('Clawback Decision Desk listening on '+handle.url)
           console.log('Data directory: '+handle.dir)
-          if(opts.repo)console.log('Pinned repository: '+opts.repo+(opts.write?' (LIVE writes enabled)':' (Simulation mode)'))
+          if(opts.repo)console.log('Pinned repository: '+opts.repo+(opts.write?' (LIVE writes enabled)':' (Dry run mode)'))
           const live=await fetchLiveReadiness(handle.port)
           if(live)console.log(formatReadinessLines(live,{running:true}))
           if(opts.open)openBrowserUrl(handle.url)

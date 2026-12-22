@@ -14,7 +14,7 @@ export function resetReadCache(){
 }
 
 function isCacheableRead(path){
-  return /^repos\/[-\w]+\/[\w][\w.-]*(?:\/commits\/[^?]+)?$/i.test(path)
+  return path==='user'||/^repos\/[-\w]+\/[\w][\w.-]*(?:\/commits\/[^?]+)?$/i.test(path)
 }
 
 function isComparePath(path){
@@ -156,7 +156,7 @@ function isAllowedSearch(params,repoLower){
   return true
 }
 
-const allowedRepoReadRel=/^(issues\/\d+(\/(comments\?per_page=100&page=\d+|timeline\?per_page=100(&page=[1-9]\d*)?))?|pulls\/\d+(\/files\?per_page=100)?|compare\/[\w.-]+\.\.\.[a-f0-9]{40}(\?per_page=1)?)$/
+const allowedRepoReadRel=/^(issues\/(?:comments\/\d+|\d+(\/(comments\?per_page=100&page=\d+|timeline\?per_page=100(&page=[1-9]\d*)?))?)|pulls\/\d+(\/files\?per_page=100)?|compare\/[\w.-]+\.\.\.[a-f0-9]{40}(\?per_page=1)?)$/
 
 // The operator pins one repository at launch. No shell, browser credentials,
 // arbitrary API endpoint, or user-supplied GitHub search expression.
@@ -225,7 +225,8 @@ export async function privateWriter(repo,{readApi=read,writeApi=write,allowPubli
       ?'Write access is required on '+repo+'.'
       :'Sandbox writes require a private repository with push permission.')
   }
-  return async(method,path,body)=>{
+  let cachedActor=null
+  const fn=async(method,path,body)=>{
     const rel=path.startsWith(root+'/')?path.slice(root.length+1):''
     if(method==='POST'&&/^issues\/\d+\/comments$/.test(rel)){
       if(typeof body?.body!=='string'||!body.body.trim()||body.body.length>6000)throw Error('Provide a comment body.')
@@ -249,6 +250,18 @@ export async function privateWriter(repo,{readApi=read,writeApi=write,allowPubli
     }
     throw Error('Writer only permits issues, comments, and open/close updates on '+repo+'.')
   }
+  fn.resolveActor=async()=>{
+    if(cachedActor)return cachedActor
+    try{
+      const viewer=await readApi('user')
+      if(viewer&&typeof viewer.login==='string'&&viewer.login.trim()){
+        cachedActor={login:viewer.login.trim().toLowerCase(),id:Number.isFinite(Number(viewer.id))?Number(viewer.id):null}
+        return cachedActor
+      }
+    }catch{}
+    return {login:'',id:null}
+  }
+  return fn
 }
 
 export async function repoReader(repo,api=read){

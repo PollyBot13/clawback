@@ -215,7 +215,7 @@ export function sqliteStore(dir){
       ).run(
         at,
         entry.operationId||null,
-        String(entry.mode||'simulation'),
+        String(entry.mode||'dry_run'),
         String(entry.source||'database'),
         redact(String(entry.action||'Event')).slice(0,300),
         entry.target?redact(String(entry.target)).slice(0,200):null,

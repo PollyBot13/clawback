@@ -75,7 +75,7 @@ function checkGhAuth({timeoutMs=2500}={}){
         const account=match?match[1].trim():''
         return resolve({installed:true,authenticated:true,account,message:account?'Signed in as @'+account:'Authenticated via gh'})
       }
-      resolve({installed:true,authenticated:false,account:'',message:'GitHub CLI is not signed in. Run `gh auth login` (public repos still work via Simulation).'})
+      resolve({installed:true,authenticated:false,account:'',message:'GitHub CLI is not signed in. Run `gh auth login` (public repos still work in Dry run mode).'})
     })
   })
 }
@@ -364,6 +364,7 @@ export async function startPortalServer(opts={}){
     throw Error('Unsupported background job kind: '+kind)
   }
 
+  const enableFixtureRoutes=Boolean(opts.enableFixtureRoutes||env.CLAWBACK_ENABLE_FIXTURE_ROUTES==='1')
   const server=createServer(async(req,res)=>{
     res.setHeader('Cache-Control','no-store')
     res.setHeader('Content-Security-Policy',"default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors "+frameAncestors)
@@ -371,8 +372,11 @@ export async function startPortalServer(opts={}){
     if(!isAllowedHost(req.headers.host))return res.writeHead(403).end()
     const [url,qs='']=req.url.split('?')
     const params=new URLSearchParams(qs)
-    const training=url.startsWith('/practice/')
-    const example=url.startsWith('/example/')
+    if(!enableFixtureRoutes&&(url==='/practice'||url.startsWith('/practice/')||url==='/example'||url.startsWith('/example/'))){
+      return res.writeHead(404).end()
+    }
+    const training=enableFixtureRoutes&&url.startsWith('/practice/')
+    const example=enableFixtureRoutes&&url.startsWith('/example/')
     const path=training?url.slice('/practice'.length):example?url.slice('/example'.length):url
     const reqRepo=req.headers['x-clawback-repo']||params.get('repo')||''
     const activeDb=()=>training

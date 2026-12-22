@@ -25,12 +25,6 @@ function syncIntervalLabel(hours){
   if(hours===24)return 'Auto-checks daily (every 24h)'
   return 'Auto-checks every '+hours+'h'
 }
-function practiceEntry(){
-  if(state.example||state.batch||state.privateRepo)return
-  const panel=el(main,'div',null,'practice')
-  link(panel,'Try two decisions →','/practice/#home')
-  el(panel,'span','Practice sandbox · Invoice exports and job retries')
-}
 function appearancePanel(){
   const card=el(main,'section',null,'panel narrow')
   el(card,'h2','Appearance')
@@ -95,7 +89,6 @@ function appearancePanel(){
 }
 function settings(){
   heading('Settings')
-  practiceEntry()
   const b=state.batch
   const sCfg=state.settings||{}
   const panel=el(main,'section',null,'panel narrow')
@@ -117,7 +110,7 @@ function settings(){
       const rInfo=el(rRow,'div',null,'settings-repo-info')
       el(rInfo,'span','','dot '+(r.liveWrite?'dot-live':'dot-sim'))
       el(rInfo,'strong',r.repo)
-      const meta=[r.liveWrite?'LIVE':'Simulation',r.inboxCount+' inbox',r.followUpCount+' follow-up',r.decisionsCount+' decisions'].join(' · ')
+      const meta=[r.liveWrite?'LIVE':'Dry run',r.inboxCount+' inbox',r.followUpCount+' follow-up',r.decisionsCount+' decisions'].join(' · ')
       el(rInfo,'span',meta,'note')
       const rActs=el(rRow,'div',null,'settings-repo-actions')
       if(r.active){
@@ -160,7 +153,7 @@ function settings(){
       connectStatus.textContent='Connected to '+info.repo+' · Write access verified'+(info.defaultBranch?' ('+info.defaultBranch+')':'')+'.'
     }else{
       connectStatus.className='connect-status connect-readonly'
-      connectStatus.textContent='Connected to '+info.repo+' · Read-only access (Simulation mode — no GitHub writes).'
+      connectStatus.textContent='Connected to '+info.repo+' · Read-only access (Dry run mode — no GitHub writes).'
     }
   }
   if(connected?.repo){
@@ -170,14 +163,14 @@ function settings(){
     connectStatus.textContent='Pinned to '+pinned+'. Click Connect to verify access.'
   }else{
     connectStatus.className='connect-status note'
-    connectStatus.textContent='Connect any GitHub repo via gh. Read-only repos (such as openclaw/openclaw) automatically run in Simulation mode with zero GitHub writes.'
+    connectStatus.textContent='Connect any GitHub repo via gh. Read-only repos (such as openclaw/openclaw) automatically run in Dry run mode with zero GitHub writes.'
   }
   if(pinned){
     el(panel,'p','Single-repo pinned portal (CLAWBACK_PRIVATE_REPO). Start an unpinned portal to connect and switch between multiple repositories.','note pinned-hint')
   }
   const execSel=field(panel,'Execution mode',state.trainingMode?'dry-run':'live',{
     live:'Live GitHub writes (post replies & close)',
-    'dry-run':'Simulation mode (read-only GitHub — no writes)'
+    'dry-run':'Dry run (read-only GitHub — no writes)'
   })
   const execNote=el(panel,'p','','note')
   const syncExecUi=()=>{
@@ -186,11 +179,11 @@ function settings(){
     execSel.value=state.trainingMode?'dry-run':'live'
     execSel.disabled=readOnly
     execNote.textContent=readOnly
-      ?'Read-only GitHub permissions on '+state.settings.connectedRepo.repo+' — Simulation mode is enforced so nothing can be posted or closed on GitHub.'
+      ?'Read-only GitHub permissions on '+state.settings.connectedRepo.repo+' — Dry run mode is enforced so nothing can be posted or closed on GitHub.'
       :!hasRepo
-        ?'Read-only repos automatically run in Simulation mode. Write-capable repos can switch between Simulation and Live once connected.'
+        ?'Read-only repos automatically run in Dry run mode. Write-capable repos can switch between Dry run and Live once connected.'
         :state.trainingMode
-          ?'Simulation mode is active: full workflow runs locally with live GitHub preflight checks and zero GitHub writes.'
+          ?'Dry run mode is active: full workflow runs locally with live GitHub preflight checks and zero GitHub writes.'
           :'Live writes enabled for '+((state.settings?.connectedRepo?.repo)||pinned||'this repository')+'.'
   }
   syncExecUi()
@@ -202,7 +195,7 @@ function settings(){
       state.sandboxWrite=Boolean(!updated.dryRun&&updated.connectedRepo?.permissions?.push)
       syncExecUi()
       counters(state)
-      notice.textContent=state.trainingMode?'Simulation mode enabled (no GitHub writes).':'Live GitHub writes enabled.'
+      notice.textContent=state.trainingMode?'Dry run mode enabled (no GitHub writes).':'Live GitHub writes enabled.'
     }catch(err){
       execSel.value=state.trainingMode?'dry-run':'live'
       notice.textContent=err.message
@@ -225,7 +218,7 @@ function settings(){
       counters(state)
       notice.textContent=res.connected.permissions?.push
         ?'Connected to '+res.connected.repo+' with write access.'
-        :'Connected to '+res.connected.repo+' in Simulation mode (read-only).'
+        :'Connected to '+res.connected.repo+' in Dry run mode (read-only).'
       if(res.created||(prevRepo&&prevRepo.toLowerCase()!==res.connected.repo.toLowerCase())){
         await render(true)
       }

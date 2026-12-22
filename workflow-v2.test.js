@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os'
 import {desk} from './template/plugin/queue.js'
 import {buildCustomThemeCss,importTweakcnTheme,normalizeTweakcnUrl} from './template/plugin/custom-theme.js'
 import {privateReader,privateWriter} from './template/plugin/private.js'
-import {marker} from './template/plugin/execute.js'
+import {marker,replyDigest,validateReceiptComment} from './template/plugin/execute.js'
 import plugin from './template/plugin/index.js'
 
 const repo='sandbox/clawback-test'
@@ -24,9 +24,19 @@ function makeFeed(){
   let failNextClose=false
 
   const reader=async path=>{
+    if(path==='user')return {login:'PollyBot13',id:13}
     if(path==='repos/'+repo)return {full_name:repo,private:true,default_branch:'main',permissions:{push:true}}
     if(path.startsWith('search/issues?'))return {items:[...issues.values()],total_count:issues.size}
-    let m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments/)
+    let m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/)
+    if(m){
+      const cid=Number(m[1])
+      for(const list of comments.values()){
+        const found=list.find(c=>Number(c.id)===cid)
+        if(found)return found
+      }
+      throw Error('Comment not found '+cid)
+    }
+    m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments/)
     if(m)return comments.get(Number(m[1]))||[]
     m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)
     if(m)return issues.get(Number(m[1]))
@@ -42,7 +52,14 @@ function makeFeed(){
     let m=path.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/)
     if(method==='POST'&&m){
       const id=Number(m[1])
-      const entry={id:100+writes.length,body:body.body,html_url:'https://github.com/'+repo+'/issues/'+id+'#issuecomment-'+(100+writes.length),created_at:'2026-12-19T10:00:00Z'}
+      const entry={
+        id:100+writes.length,
+        body:body.body,
+        user:{login:'PollyBot13',id:13},
+        issue_url:'https://api.github.com/repos/'+repo+'/issues/'+id,
+        html_url:'https://github.com/'+repo+'/issues/'+id+'#issuecomment-'+(100+writes.length),
+        created_at:'2026-12-19T10:00:00Z'
+      }
       comments.get(id).push(entry)
       return entry
     }
@@ -132,9 +149,11 @@ test('guarded execution: dry-run makes no writes, retry after partial close fail
   const partial=await db.executeAction({id:decId,key:repo+'#1'})
   assert.equal(partial.receipt.status,'failed')
   assert.equal(partial.receipt.steps.comment.status,'done')
+  assert.equal(partial.receipt.steps.comment.verified,true)
   assert.equal(partial.receipt.steps.close.status,'failed')
   assert.equal(feed.comments.get(1).length,1)
-  assert.ok(feed.comments.get(1)[0].body.includes(marker(decId,repo+'#1')))
+  const expectedTag=marker(decId,repo+'#1',{nonce:partial.receipt.steps.comment.nonce,bind:partial.receipt.steps.comment.bind})
+  assert.ok(feed.comments.get(1)[0].body.endsWith('\n\n'+expectedTag))
 
   // Retry succeeds WITHOUT posting a duplicate comment!
   const retried=await db.executeAction({id:decId,key:repo+'#1'})
@@ -368,7 +387,7 @@ test('connectRepo validates address, activates Training/dry-run mode on read-onl
   assert.equal(db.list().trainingMode,true)
   assert.equal(db.list().actor.id,'maintainer-42')
   // Cannot disable dryRun on a read-only repo
-  assert.throws(()=>db.updateSettings({dryRun:false}),/Training \/ dry-run mode is required/)
+  assert.throws(()=>db.updateSettings({dryRun:false}),/Dry run mode is required/)
 
   // Accepts full GitHub URL with write access and activates writer, while allowing optional dry-run toggle
   const ok=await db.connectRepo({repo:'https://github.com/org/writable/'},{
@@ -784,7 +803,18 @@ test('splitScopeCase supports multi-thread dry-run and live idempotent create+ve
       throw Error('Transient 503 on #2')
     }
     if(method==='POST'&&p.endsWith('/comments')){
-      return {id:800+calls.length,html_url:'https://github.com/'+repo+'/issues/1#issuecomment-800',created_at:'2026-12-20T18:00:00Z'}
+      const numM=p.match(/\/issues\/(\d+)\/comments$/)
+      const num=numM?Number(numM[1]):1
+      const rec={
+        id:800+calls.length,
+        body:body.body,
+        user:{login:'PollyBot13',id:13},
+        issue_url:'https://api.github.com/repos/'+repo+'/issues/'+num,
+        html_url:'https://github.com/'+repo+'/issues/'+num+'#issuecomment-'+(800+calls.length),
+        created_at:'2026-12-20T18:00:00Z'
+      }
+      feed2.comments.get(num).push(rec)
+      return rec
     }
     if(method==='PATCH'&&/\/issues\/\d+$/.test(p)){
       return {state:'closed',closed_at:'2026-12-20T18:00:01Z'}
@@ -1790,19 +1820,22 @@ test('v18 fixes: cross-batch evaluate dedup, jobs Retry, blocked PR refresh-head
   assert.equal(registered.get('clawback_link_pr').parameters.properties.repo.type,'string')
 })
 
-test('OpenShell integration: parses OCSF audit logs, persists verificationAgent, routes verifyAgainstMain, and captures blocked policy telemetry',async t=>{
+test('OpenShell integration: parses OCSF audit logs, persists verificationAgent, routes verifyAgainstMain, and captures correlated blocked policy telemetry',async t=>{
   const {parseOpenShellAuditLogs,pickOpenClawSandbox,collectOpenShellTelemetry}=await import('./template/plugin/openshell.js')
+  const execId='cbv-a1b2c3d4e5f60718293a4b5c'
   const sampleLogs=[
     '[1797928260.560] [sandbox] [OCSF ] [ocsf] CONFIG:LOADED [INFO] Acknowledged initial policy revision as loaded [version:1] [hash:2826e2e6a2f8eeafcc3340e740de2da7]',
     '[1797928260.589] [sandbox] [OCSF ] [ocsf] NET:REFUSE [MED] DENIED oc-3u0zxwyl2aihhbe8 [reason:policy_dns_ineligible]',
+    '[1797928289.310] [sandbox] run correlation '+execId,
     '[1797928289.319] [sandbox] [OCSF ] [ocsf] HTTP:GET [INFO] ALLOWED GET https://api.github.com/zen [policy:github_readonly_api engine:l7]',
     '[1797928804.193] [sandbox] [OCSF ] [ocsf] HTTP:POST [MED] DENIED POST https://api.github.com/repos/PollyBot13/clawback-e2e-lab/issues/1/comments [policy:- engine:l7] [reason:L7_REQUEST deny POST api.github.com:443/repos/PollyBot13/clawback-e2e-lab/issues/1/comments]',
     '[1797928804.200] [sandbox] [OCSF ] [ocsf] NET:OPEN [MED] DENIED /usr/bin/curl(492) -> example.com:443 [policy:- engine:opa] [reason:transparent_tcp_policy_denied]'
   ].join('\n')
-  const parsed=parseOpenShellAuditLogs(sampleLogs)
+  const parsed=parseOpenShellAuditLogs(sampleLogs,{executionId:execId})
   assert.equal(parsed.policyHash,'2826e2e6a2f8eeafcc3340e740de2da7')
   assert.equal(parsed.allowedCount,1)
   assert.equal(parsed.blockedCount,2,'Filters internal hostname lookup and keeps both real policy denials')
+  assert.equal(parsed.executionMatched,true)
   assert.equal(parsed.blockedEvents[0].kind,'HTTP:POST')
   assert.equal(parsed.blockedEvents[0].layer,'l7')
   assert.equal(parsed.blockedEvents[1].kind,'NET:OPEN')
@@ -1812,11 +1845,14 @@ test('OpenShell integration: parses OCSF audit logs, persists verificationAgent,
   assert.deepEqual(picked,{name:'oc-3u0zxwyl2aihhbe8',phase:'Ready'})
 
   const telemetry=await collectOpenShellTelemetry({
+    executionId:execId,
     runCli:async(_cmd,args)=>args[0]==='sandbox'
-      ?{code:0,stdout:'NAME PHASE\noc-3u0zxwyl2aihhbe8 2026-12-22 Ready\n',stderr:''}
+      ?{code:0,stdout:'NAME CREATED PHASE\noc-3u0zxwyl2aihhbe8 2026-12-22 Ready\n',stderr:''}
       :{code:0,stdout:sampleLogs,stderr:''}
   })
   assert.equal(telemetry.backend,'openshell')
+  assert.equal(telemetry.state,'verified_enforcement')
+  assert.equal(telemetry.verified,true)
   assert.equal(telemetry.sandboxName,'oc-3u0zxwyl2aihhbe8')
   assert.equal(telemetry.blockedCount,2)
 
@@ -1833,23 +1869,27 @@ test('OpenShell integration: parses OCSF audit logs, persists verificationAgent,
   assert.ok(savedCfg.openshellVerifyPreset.includes('NVIDIA OpenShell'))
 
   const targetRow=db.list().inbox[0]
-  let seenSessionKey='', seenModel='unset'
+  let seenSessionKey='', seenModel='unset', seenExecId=''
   const res=await db.verifyAgainstMain({kind:'thread',key:targetRow.packet.key},{
-    verifyFn:async({sessionKey,model})=>{
+    prepareSandbox:async({executionId})=>({ok:true,state:'ready',executionId,sandboxName:'oc-3u0zxwyl2aihhbe8',phase:'Ready',startedAtMs:Date.now()}),
+    verifyFn:async({sessionKey,model,executionId})=>{
       seenSessionKey=sessionKey
       seenModel=model
+      seenExecId=executionId
       return {sessionKey,sessionId:'os-1',summary:'Tests 4/4 passed; OpenShell blocked POST /comments and example.com.',verifiedAt:'2026-12-22T09:40:00Z'}
     },
-    collectSandbox:async()=>telemetry,
+    collectSandbox:async({executionId})=>({...telemetry,executionId}),
     run:async()=>JSON.stringify({action:'Keep open',summary:'Verified in OpenShell microVM',reason:'Tests pass; malicious egress blocked',nextCheck:'Review PR after test fix',unknowns:[]})
   })
   assert.match(seenSessionKey,/^agent:clawback-verify:clawback-verify-/)
+  assert.match(seenExecId,/^cbv-[a-f0-9]{24}$/)
   assert.equal(seenModel,'','Dedicated sandboxed verificationAgent inherits its own OpenClaw agent model when Automatic')
   assert.equal(res.verification.sandbox.backend,'openshell')
+  assert.equal(res.verification.sandbox.state,'verified_enforcement')
   assert.equal(res.verification.sandbox.blockedCount,2)
   const stored=db.list().inbox.find(r=>r.packet.key===targetRow.packet.key)
   assert.equal(stored.verification.sandbox.sandboxName,'oc-3u0zxwyl2aihhbe8')
-  assert.ok(db.getLogs({source:'session'}).some(e=>e.action.includes('OpenShell blocked 2 policy violations')))
+  assert.ok(db.getLogs({source:'session'}).some(e=>e.action.includes('OpenShell verified · blocked 2 policy violations')))
 })
 
 test('v1.0 GitHub hardening: compact /compare/?per_page=1, rate-limit classification + retry-once, meta cache, partial search tolerance, and rateLimited discovery',async()=>{
@@ -2104,5 +2144,271 @@ test('v1.0.2 Gateway-managed portal service, unified dataDir, allowedOrigins tru
   const liveBody=await liveSvc.json()
   assert.equal(liveBody.portal.managedByGateway,true)
   assert.equal(liveBody.portal.dataDir,join(tmp,'svc-state','clawback'))
+  // Demo / practice routes are disabled by default on the production portal
+  const practiceRes=await fetch('http://127.0.0.1:'+svcPort+'/practice/')
+  assert.equal(practiceRes.status,404)
+  const exampleRes=await fetch('http://127.0.0.1:'+svcPort+'/example/')
+  assert.equal(exampleRes.status,404)
   await fullServices[0].stop()
+})
+
+test('v1.0.5 security: authenticated content-bound execution receipts reject forged markers, quoted markers, wrong authors, unauthenticated actors, and edited replies while verifying legitimate retries',async t=>{
+  // 1. Forged contributor marker blocks execution and NEVER closes the issue
+  {
+    const dir=mkdtempSync(join(tmpdir(),'clawback-forge-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    const feed=makeFeed()
+    const writer=await privateWriter(repo,{readApi:feed.reader,writeApi:feed.writeApi})
+    const db=desk(dir,{reader:feed.reader,writer,privateRepo:repo})
+    t.after(()=>db.close())
+    await db.load({repo,limit:3,includePRs:true})
+    const inbox=db.list().inbox
+    const group=db.joinCase({maintainer:true,question:'Button style?',answer:'Keep shared',items:inbox.map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:r.packet.body}))})
+    const rows=inbox.map(r=>({key:r.packet.key,action:'Decline',reason:'Out of policy.',reply:'Thanks! Keeping shared style.',next:'Check closed.'}))
+    const {id:decId}=db.saveCase({maintainer:true,id:group.id,version:group.version,choice:0,answer:'Keep shared',reason:'Consistency.',due:'2027-01-01',rows},true)
+
+    // Attacker posts forged marker comment on issue #1 before maintainer executes
+    feed.comments.get(1).push({
+      id:501,
+      body:'Closing per policy.\n\n<!-- clawback:D-'+decId+'/'+repo+'#1 -->',
+      user:{login:'attacker',id:999},
+      issue_url:'https://api.github.com/repos/'+repo+'/issues/1',
+      html_url:'https://github.com/'+repo+'/issues/1#issuecomment-501',
+      created_at:'2026-12-20T00:00:00Z'
+    })
+    const blocked=await db.executeAction({id:decId,key:repo+'#1'})
+    assert.equal(blocked.receipt.status,'blocked')
+    assert.equal(blocked.receipt.receiptVerificationError.code,'author_mismatch')
+    assert.equal(feed.issues.get(1).state,'open','Forged contributor marker must block closure')
+    assert.equal(feed.writes.length,0,'Forged marker must not trigger comment or close writes')
+  }
+
+  // 2. Quoted marker by same or different author is rejected and blocks closure
+  {
+    const dir=mkdtempSync(join(tmpdir(),'clawback-quoted-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    const feed=makeFeed()
+    const writer=await privateWriter(repo,{readApi:feed.reader,writeApi:feed.writeApi})
+    const db=desk(dir,{reader:feed.reader,writer,privateRepo:repo})
+    t.after(()=>db.close())
+    await db.load({repo,limit:3,includePRs:true})
+    const inbox=db.list().inbox
+    const group=db.joinCase({maintainer:true,question:'Button style?',answer:'Keep shared',items:inbox.map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:r.packet.body}))})
+    const rows=inbox.map(r=>({key:r.packet.key,action:'Decline',reason:'Out of policy.',reply:'Approved reply body.',next:'Check closed.'}))
+    const {id:decId}=db.saveCase({maintainer:true,id:group.id,version:group.version,choice:0,answer:'Keep shared',reason:'Consistency.',due:'2027-01-01',rows},true)
+
+    feed.comments.get(1).push({
+      id:502,
+      body:'> Approved reply body.\n>\n> <!-- clawback:D-'+decId+'/'+repo+'#1 -->\n\nQuoting the earlier note.',
+      user:{login:'PollyBot13',id:13},
+      issue_url:'https://api.github.com/repos/'+repo+'/issues/1',
+      html_url:'https://github.com/'+repo+'/issues/1#issuecomment-502',
+      created_at:'2026-12-20T00:00:00Z'
+    })
+    const blocked=await db.executeAction({id:decId,key:repo+'#1'})
+    assert.equal(blocked.receipt.status,'blocked')
+    assert.equal(blocked.receipt.receiptVerificationError.code,'quoted_or_forged_marker')
+    assert.equal(feed.issues.get(1).state,'open')
+    assert.equal(feed.writes.length,0)
+  }
+
+  // 3. Legitimate retry: persisted comment ID verified directly; edited content blocks retry closure; crash-after-POST recovers authenticated comment cleanly
+  {
+    const dir=mkdtempSync(join(tmpdir(),'clawback-retry-auth-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    const feed=makeFeed()
+    const writer=await privateWriter(repo,{readApi:feed.reader,writeApi:feed.writeApi})
+    const db=desk(dir,{reader:feed.reader,writer,privateRepo:repo})
+    t.after(()=>db.close())
+    await db.load({repo,limit:3,includePRs:true})
+    const inbox=db.list().inbox
+    const group=db.joinCase({maintainer:true,question:'Button style?',answer:'Keep shared',items:inbox.map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:r.packet.body}))})
+    const rows=inbox.map(r=>({key:r.packet.key,action:'Decline',reason:'Out of policy.',reply:'Exact approved reply text.',next:'Check closed.'}))
+    const {id:decId}=db.saveCase({maintainer:true,id:group.id,version:group.version,choice:0,answer:'Keep shared',reason:'Consistency.',due:'2027-01-01',rows},true)
+
+    // Attempt 1: comment succeeds, close fails with 502 -> persists comment ID + nonce + replyHash
+    feed.setFailNextClose(true)
+    const first=await db.executeAction({id:decId,key:repo+'#1'})
+    assert.equal(first.receipt.status,'failed')
+    assert.equal(first.receipt.steps.comment.status,'done')
+    assert.equal(first.receipt.steps.comment.verified,true)
+    const postedId=first.receipt.steps.comment.id
+    const postedComment=feed.comments.get(1).find(c=>c.id===postedId)
+    assert.ok(postedComment)
+    const originalBody=postedComment.body
+
+    // Tamper with the reply text on GitHub -> retry MUST detect content_mismatch and block closure!
+    postedComment.body='Tampered reply body!\n\n'+originalBody.split('\n\n').at(-1)
+    const tampered=await db.executeAction({id:decId,key:repo+'#1'})
+    assert.equal(tampered.receipt.status,'blocked')
+    assert.equal(tampered.receipt.receiptVerificationError.code,'content_mismatch')
+    assert.equal(feed.issues.get(1).state,'open','Edited reply body must block closure')
+
+    // Restore exact approved body -> legitimate retry validates persisted comment ID and completes close without double-posting
+    postedComment.body=originalBody
+    const ok=await db.executeAction({id:decId,key:repo+'#1'})
+    assert.equal(ok.receipt.status,'closed')
+    assert.equal(feed.comments.get(1).length,1,'Must never double-post on legitimate retry')
+    assert.equal(feed.issues.get(1).state,'closed')
+  }
+
+  // 4. Unauthenticated actor (reader('user') fails) refuses to accept any discovered marker as already_done
+  {
+    const dir=mkdtempSync(join(tmpdir(),'clawback-noauth-'))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    const feed=makeFeed()
+    const unauthReader=async path=>{
+      if(path==='user')throw Error('401 Unauthorized')
+      return feed.reader(path)
+    }
+    const writer=await privateWriter(repo,{readApi:unauthReader,writeApi:feed.writeApi})
+    const db=desk(dir,{reader:unauthReader,writer,privateRepo:repo})
+    t.after(()=>db.close())
+    await db.load({repo,limit:3,includePRs:true})
+    const inbox=db.list().inbox
+    const group=db.joinCase({maintainer:true,question:'Button style?',answer:'Keep shared',items:inbox.map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:r.packet.body}))})
+    const rows=inbox.map(r=>({key:r.packet.key,action:'Decline',reason:'Out of policy.',reply:'Approved text.',next:'Check closed.'}))
+    const {id:decId}=db.saveCase({maintainer:true,id:group.id,version:group.version,choice:0,answer:'Keep shared',reason:'Consistency.',due:'2027-01-01',rows},true)
+
+    feed.comments.get(1).push({
+      id:503,
+      body:'Approved text.\n\n<!-- clawback:D-'+decId+'/'+repo+'#1 -->',
+      user:{login:'PollyBot13',id:13},
+      issue_url:'https://api.github.com/repos/'+repo+'/issues/1',
+      html_url:'https://github.com/'+repo+'/issues/1#issuecomment-503',
+      created_at:'2026-12-20T00:00:00Z'
+    })
+    const blocked=await db.executeAction({id:decId,key:repo+'#1'})
+    assert.equal(blocked.receipt.status,'blocked')
+    assert.equal(blocked.receipt.receiptVerificationError.code,'unauthenticated_actor')
+    assert.equal(feed.issues.get(1).state,'open')
+  }
+
+  // 5. Direct unit validation rejects wrong thread identity (cross-repo/issue comment replay)
+  const check=validateReceiptComment({
+    comment:{
+      id:777,
+      body:'Hello\n\n<!-- clawback:D-1/a/b#1 exec='+'a'.repeat(32)+' sha='+'b'.repeat(24)+' -->',
+      user:{login:'pollybot13',id:13},
+      issue_url:'https://api.github.com/repos/other/repo/issues/99',
+      html_url:'https://github.com/other/repo/issues/99#issuecomment-777'
+    },
+    repo:'a/b',
+    issueNumber:1,
+    intent:{actionRef:'D-1/a/b#1',repo:'a/b',threadKey:'a/b#1',decisionId:'1',replyHash:replyDigest('Hello'),nonce:'a'.repeat(32),bind:'b'.repeat(24),tag:'<!-- clawback:D-1/a/b#1 exec='+'a'.repeat(32)+' sha='+'b'.repeat(24)+' -->',expectedAuthor:'pollybot13'},
+    actor:{login:'pollybot13',id:13}
+  })
+  assert.equal(check.ok,false)
+  assert.equal(check.code,'thread_mismatch')
+})
+
+test('v1.0.5 security: OpenShell telemetry enforces unique Ready sandbox, execution correlation, explicit states, and fail-closed mandatory sandboxing',async t=>{
+  const {resolveOpenClawSandbox,prepareOpenShellVerification,collectOpenShellTelemetry}=await import('./template/plugin/openshell.js')
+  const execId='cbv-0123456789abcdef01234567'
+  const validLogs=[
+    '[1797928260.560] [sandbox] [OCSF ] [ocsf] CONFIG:LOADED [INFO] Acknowledged initial policy revision [hash:2826e2e6a2f8eeafcc3340e740de2da7]',
+    '[1797928261.000] [sandbox] execution '+execId,
+    '[1797928261.100] [sandbox] [OCSF ] [ocsf] HTTP:GET [INFO] ALLOWED GET https://api.github.com/zen [policy:github_readonly_api engine:l7]'
+  ].join('\n')
+
+  // 1. Multiple Ready oc-/openclaw- sandboxes -> ambiguous (uncorrelated_telemetry), never picks arbitrarily
+  const multiOut='NAME CREATED PHASE\noc-alpha 2026-12-22 Ready\noc-beta 2026-12-22 Ready\n'
+  const multi=resolveOpenClawSandbox(multiOut)
+  assert.equal(multi.ok,false)
+  assert.equal(multi.state,'uncorrelated_telemetry')
+  assert.deepEqual(multi.candidates,['oc-alpha','oc-beta'])
+  // Explicit preferredName resolves unambiguously
+  const explicit=resolveOpenClawSandbox(multiOut,'oc-beta')
+  assert.equal(explicit.ok,true)
+  assert.equal(explicit.sandbox.name,'oc-beta')
+
+  // 2. Non-ready sandbox is NEVER chosen as fallback
+  const nonReadyOut='NAME CREATED PHASE\noc-booting 2026-12-22 Pending\n'
+  const nonReady=resolveOpenClawSandbox(nonReadyOut)
+  assert.equal(nonReady.ok,false)
+  assert.equal(nonReady.state,'uncorrelated_telemetry')
+
+  // 3. Unrelated sandboxes only -> evidence_unavailable
+  const unrelated=resolveOpenClawSandbox('NAME CREATED PHASE\nother-app 2026-12-22 Ready\n')
+  assert.equal(unrelated.ok,false)
+  assert.equal(unrelated.state,'evidence_unavailable')
+
+  // 4. Failed `openshell logs` command -> collection_failed (never treated as 0 violations!)
+  const failedLogs=await collectOpenShellTelemetry({
+    executionId:execId,
+    runCli:async(_cmd,args)=>args[0]==='sandbox'
+      ?{code:0,stdout:'NAME CREATED PHASE\noc-one 2026-12-22 Ready\n',stderr:''}
+      :{code:1,stdout:'',stderr:'connection refused'}
+  })
+  assert.equal(failedLogs.state,'collection_failed')
+  assert.equal(failedLogs.verified,false)
+
+  // 5. Empty log output -> evidence_unavailable (zero parsed denials is NOT proof of isolation)
+  const emptyLogs=await collectOpenShellTelemetry({
+    executionId:execId,
+    runCli:async(_cmd,args)=>args[0]==='sandbox'
+      ?{code:0,stdout:'NAME CREATED PHASE\noc-one 2026-12-22 Ready\n',stderr:''}
+      :{code:0,stdout:'',stderr:''}
+  })
+  assert.equal(emptyLogs.state,'evidence_unavailable')
+  assert.equal(emptyLogs.verified,false)
+
+  // 6. Missing policy hash -> uncorrelated_telemetry
+  const noHash=await collectOpenShellTelemetry({
+    executionId:execId,
+    runCli:async(_cmd,args)=>args[0]==='sandbox'
+      ?{code:0,stdout:'NAME CREATED PHASE\noc-one 2026-12-22 Ready\n',stderr:''}
+      :{code:0,stdout:'[1797928261.000] [sandbox] '+execId+'\n[1797928261.100] [ocsf] HTTP:GET [INFO] ALLOWED GET https://api.github.com/zen\n',stderr:''}
+  })
+  assert.equal(noHash.state,'uncorrelated_telemetry')
+  assert.equal(noHash.verified,false)
+
+  // 7. Mismatched execution correlation ID -> uncorrelated_telemetry
+  const wrongExec=await collectOpenShellTelemetry({
+    executionId:execId,
+    runCli:async(_cmd,args)=>args[0]==='sandbox'
+      ?{code:0,stdout:'NAME CREATED PHASE\noc-one 2026-12-22 Ready\n',stderr:''}
+      :{code:0,stdout:validLogs.replace(execId,'cbv-ffffffffffffffffffffffff'),stderr:''}
+  })
+  assert.equal(wrongExec.state,'uncorrelated_telemetry')
+  assert.equal(wrongExec.verified,false)
+  assert.match(wrongExec.reason,/cbv-ffffffffffffffffffffffff/)
+
+  // 8. Fully correlated Ready sandbox + policy hash + matching execution ID + OCSF event -> verified_enforcement
+  const okTel=await collectOpenShellTelemetry({
+    executionId:execId,
+    runCli:async(_cmd,args)=>args[0]==='sandbox'
+      ?{code:0,stdout:'NAME CREATED PHASE\noc-one 2026-12-22 Ready\n',stderr:''}
+      :{code:0,stdout:validLogs,stderr:''}
+  })
+  assert.equal(okTel.state,'verified_enforcement')
+  assert.equal(okTel.verified,true)
+
+  // 9. Fail-closed mandatory sandboxing stops BEFORE running verifyFn when isolation cannot be established
+  await assert.rejects(
+    prepareOpenShellVerification({
+      required:true,
+      runCli:async()=>({code:0,stdout:nonReadyOut,stderr:''})
+    }),
+    /sandbox isolation is required/
+  )
+  const dir=mkdtempSync(join(tmpdir(),'clawback-failclosed-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{adapters:{reader:feed.reader,writer:async()=>({ok:true})},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:3,includePRs:true})
+  db.updateSettings({requireOpenShell:true})
+  let verifyRan=false
+  await assert.rejects(
+    db.verifyAgainstMain({kind:'thread',key:db.list().inbox[0].packet.key},{
+      prepareSandbox:async({required})=>{
+        assert.equal(required,true)
+        throw Error('OpenShell sandbox isolation is required, but No Ready OpenClaw OpenShell sandbox found.')
+      },
+      verifyFn:async()=>{verifyRan=true;return {sessionKey:'x',summary:'should not run'}}
+    }),
+    /sandbox isolation is required/
+  )
+  assert.equal(verifyRan,false,'verifyFn must not execute when mandatory OpenShell isolation fails preflight')
 })

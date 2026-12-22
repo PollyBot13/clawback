@@ -121,7 +121,7 @@ def walkthrough(browser, width):
 
 
 with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
-    env = dict(os.environ, PORT="14368", CLAWBACK_DIR=tmp)
+    env = dict(os.environ, PORT="14368", CLAWBACK_DIR=tmp, CLAWBACK_ENABLE_FIXTURE_ROUTES="1")
     server = subprocess.Popen(["node", str(ROOT / "portal.js")], env=env)
     try:
         for _ in range(60):

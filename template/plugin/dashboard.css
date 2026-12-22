@@ -602,6 +602,8 @@ textarea{field-sizing:content;max-height:70svh}
 .verify-attach-actions{margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .openshell-banner{margin:6px 0 8px;padding:9px 11px;border-radius:var(--radius-sm);border:1px solid var(--pill-ok-border);border-left:3px solid var(--ok);background:var(--pill-ok-bg);font-size:12.5px}
 .openshell-banner.has-blocks{border-color:var(--pill-warn-border);border-left-color:var(--warn);background:var(--pill-warn-bg)}
+.openshell-banner.is-unavailable{border-color:var(--border-strong);border-left-color:var(--muted);background:var(--bg-elevated)}
+.openshell-reason{margin:5px 0 0;font-size:11.5px;line-height:1.45;color:var(--muted)}
 .openshell-banner-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;line-height:1.35}
 .openshell-tag{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;background:var(--card);border:1px solid var(--border-strong);color:var(--text-strong)}
 .openshell-meta{font-family:var(--mono);font-size:11px;color:var(--muted)}
@@ -723,7 +725,7 @@ body.has-jobs-bar #status:not(:empty){bottom:calc(12px + var(--jobs-bar-offset,7
 .help-callout-body{min-width:0}
 .help-callout-body strong{display:block;font-size:13.5px;color:var(--text-strong);margin-bottom:2px}
 .help-callout-body p{margin:0;font-size:12.5px;line-height:1.48;color:var(--muted)}
-.help-path-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:10px 0 6px}
+.help-path-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:10px 0 6px}
 .help-path-card{padding:13px 14px;border-radius:var(--radius-md);background:var(--bg-accent);border:1px solid var(--border);display:flex;flex-direction:column;gap:6px}
 .help-path-card .pill-earned{margin-left:0;width:fit-content}
 .help-path-card h3{margin:2px 0 0;font-size:15px}
