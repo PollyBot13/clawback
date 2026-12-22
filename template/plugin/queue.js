@@ -1180,11 +1180,11 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const model=(reviewAgent!=='main'&&!explicitSettingModel&&!input?.model)
       ?''
       :await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
-    const seeded=await seedFn({sessionKey,brief:lines.join('\n'),model,signal})
+    const seeded=await seedFn({sessionKey,brief:lines.join('\n'),label:'Clawback review · '+repo,model,signal})
     const record={sessionKey:seeded.sessionKey,sessionId:seeded.sessionId||null,seededAt:seeded.seededAt||now()}
     writeSetting('reviewSessions',{...savedMap,[mapKey]:record})
     const url=chatBase?chatBase+'?session='+encodeURIComponent(record.sessionKey):''
-    logEvent({source:'session',action:'Seeded OpenClaw review chat ('+kind+' '+targetId+')',target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url}})
+    logEvent({source:'session',action:'Injected OpenClaw review chat context ('+kind+' '+targetId+')',target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url,mode:'chat.inject',runStarted:false}})
     return {...record,url,existing:false}
   }
   async function openPrSession(input,{seedFn=seedReviewSession,chatBase='',signal}={}){
@@ -1250,11 +1250,11 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const model=(reviewAgent!=='main'&&!explicitSettingModel&&!input?.model)
       ?''
       :await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
-    const seeded=await seedFn({sessionKey,brief:briefLines.join('\n'),model,signal})
+    const seeded=await seedFn({sessionKey,brief:briefLines.join('\n'),label:'Clawback PR handoff · '+repo,model,signal})
     const record={sessionKey:seeded.sessionKey,sessionId:seeded.sessionId||null,seededAt:seeded.seededAt||now()}
     writeSetting('prSessions',{...savedMap,[mapKey]:record})
     const url=chatBase?chatBase+'?session='+encodeURIComponent(record.sessionKey):''
-    logEvent({source:'session',action:'Seeded PR handoff chat for '+(kind==='decision'?'D-'+targetId:targetId),target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url}})
+    logEvent({source:'session',action:'Injected PR handoff chat context for '+(kind==='decision'?'D-'+targetId:targetId),target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url,mode:'chat.inject',runStarted:false}})
     return {...record,url,existing:false}
   }
   async function openVerifySession(input,{seedFn=seedReviewSession,chatBase='',signal}={}){
@@ -1317,11 +1317,11 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const model=(verifyAgent!==activeReviewAgent()&&!explicitSettingModel&&!input?.model)
       ?''
       :await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
-    const seeded=await seedFn({sessionKey,brief:briefLines.join('\n'),model,signal})
+    const seeded=await seedFn({sessionKey,brief:briefLines.join('\n'),label:'Clawback verify · '+repo,model,signal})
     const record={sessionKey:seeded.sessionKey,sessionId:seeded.sessionId||null,seededAt:seeded.seededAt||now()}
     writeSetting('verifySessions',{...savedMap,[mapKey]:record})
     const url=chatBase?chatBase+'?session='+encodeURIComponent(record.sessionKey):''
-    logEvent({source:'session',action:'Seeded main verification session ('+kind+' '+targetId+')',target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url}})
+    logEvent({source:'session',action:'Injected main verification session context ('+kind+' '+targetId+')',target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url,mode:'chat.inject',runStarted:false}})
     return {...record,url,existing:false}
   }
   async function verifyAgainstMain(input,{verifyFn=runVerifyTurn,prepareSandbox=prepareOpenShellVerification,collectSandbox=collectOpenShellTelemetry,run,reader:overrideReader,chatBase='',progress=()=>{},signal}={}){
@@ -1400,12 +1400,14 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       :Boolean(readSetting('requireOpenShell',false))
     const shouldCheckSandbox=verifyFn===runVerifyTurn||prepareSandbox!==prepareOpenShellVerification||collectSandbox!==collectOpenShellTelemetry||requireSandbox
 
-    // Resolve and bind the intended OpenShell sandbox + unpredictable execution ID BEFORE running verification.
-    // Fails closed before execution when requireSandbox=true and isolation cannot be established.
+    // Verify OpenClaw agent-to-OpenShell execution binding AND resolve the intended Ready OpenShell sandbox
+    // + unpredictable execution ID BEFORE running verification.
+    // Fails closed before execution when requireSandbox=true and isolation binding cannot be proven.
     const executionId=createVerificationExecutionId()
     let prep=null
     if(shouldCheckSandbox){
       prep=await Promise.resolve(prepareSandbox({
+        sessionKey,
         sandboxName:configuredSandbox,
         required:requireSandbox,
         executionId,
@@ -1413,6 +1415,11 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
         signal
       }))
     }
+    if(requireSandbox&&(!prep||prep.ok!==true||prep.agentBound===false)){
+      const why=prep?.reason||'OpenClaw verification agent is not bound to a Ready OpenShell sandbox.'
+      throw Error('OpenShell sandbox isolation is required, but '+why)
+    }
+    const agentBound=prep?(prep.ok===true&&prep.agentBound!==false):false
     const boundSandbox=prep?.sandboxName||configuredSandbox||null
     const startedAtMs=prep?.startedAtMs||Date.now()
     const briefWithCorrelation=[
@@ -1429,7 +1436,16 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       :await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
     const adviceModel=await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
     progress('Running OpenClaw verification against '+(mainCheck?.defaultBranch||'main')+(verifyAgent!==reviewAgent?' via '+verifyAgent:''))
-    const verified=await verifyFn({sessionKey,brief:briefWithCorrelation.join('\n'),model:verifyModel,executionId,sandboxName:boundSandbox,signal})
+    const verified=await verifyFn({
+      sessionKey,
+      brief:briefWithCorrelation.join('\n'),
+      model:verifyModel,
+      executionId,
+      sandboxName:boundSandbox,
+      requireSandbox,
+      sandboxBinding:prep,
+      signal
+    })
     const elapsedSec=Math.max(20,Math.ceil((Date.now()-t0)/1000)+15)
     let sandbox=null
     if(shouldCheckSandbox){
@@ -1438,7 +1454,8 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
           backend:'openshell',
           state:prep.state||'evidence_unavailable',
           verified:false,
-          reason:prep.reason||'OpenShell sandbox was not available before verification.',
+          agentBound:Boolean(prep.agentBound),
+          reason:prep.reason||'OpenShell sandbox isolation was not established before verification.',
           sandboxName:prep.sandboxName||null,
           phase:prep.phase||null,
           executionId,
@@ -1459,11 +1476,14 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
           sessionKey:verified.sessionKey||sessionKey,
           startedAtMs,
           agentId:verifyAgent,
+          agentBound,
+          bindingReason:prep?.reason||'',
           signal
         })).catch(err=>({
           backend:'openshell',
           state:'collection_failed',
           verified:false,
+          agentBound,
           reason:'OpenShell telemetry collection threw: '+(err?.message||'unknown error'),
           sandboxName:boundSandbox,
           phase:prep?.phase||null,
