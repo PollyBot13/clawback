@@ -3,6 +3,7 @@ import {draftCopy} from './brief.js'
 import {editor} from './editor.js'
 import {clearGroupEdit,counters,dashboard,evidence,followPicker,followQueue,joinControl,nextFollowUpHref,picker,savedCard,savedCase,savedPicker,selectGroupChoice,threadFollowRoute} from './dashboard.js'
 import {followUpCard,followUpCase,renderMulticolorProgress} from './followup.js'
+import {renderHelpPage} from './help.js'
 import {hasRunningJobs,initJobsBar,refreshJobs} from './jobs-ui.js'
 import {renderLogPage} from './log.js'
 import {renderModelPicker} from './model-picker.js'
@@ -1180,12 +1181,13 @@ async function render(refresh=false){
     const group=state.groups.find(g=>g.id===key)
     const saved=state.groupHistory.find(e=>String(e.id)===key)
     counters(state)
-    const tab=page==='case'?row?.decision?'follow':'home':['followup','thread-followup'].includes(page)?'follow':['saved','decision'].includes(page)?'history':page==='log'?'log':['group','threads'].includes(page)?'home':!state.batch?'settings':page||'home'
+    const tab=page==='help'?'help':page==='case'?row?.decision?'follow':'home':['followup','thread-followup'].includes(page)?'follow':['saved','decision'].includes(page)?'history':page==='log'?'log':['group','threads'].includes(page)?'home':!state.batch?'settings':page||'home'
     for(const a of document.querySelectorAll('nav a')){
       if(a.hash==='#'+tab)a.setAttribute('aria-current','page')
       else a.removeAttribute('aria-current')
     }
-    if(page==='log')await renderLogPage(state)
+    if(page==='help')renderHelpPage(state)
+    else if(page==='log')await renderLogPage(state)
     else if(page==='settings'||!state.batch)settings()
     else if(page==='group'&&group)dashboard(state,group)
     else if(page==='followup'&&saved)followUpCase(saved,render,state,{followPicker,nextFollowUpHref,evidence})

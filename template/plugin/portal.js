@@ -53,8 +53,17 @@ const jobs=createJobManager()
 let sandbox,practice,running,draftRunning
 
 const files=new Map([['/',['desk.html','text/html']],['/openclaw-theme.css',['openclaw-theme.css','text/css']],['/desk.css',['desk.css','text/css']],['/theme.js',['theme.js','text/javascript']],['/mobile.js',['mobile.js','text/javascript']],['/workflow.js',['workflow.js','text/javascript']],['/editor.js',['editor.js','text/javascript']],['/view.js',['view.js','text/javascript']]])
-for(const name of ['choices','impact','dashboard','brief','recall','followup','advice-ui','log','model-picker','jobs-ui'])files.set('/'+name+'.js',[name+'.js','text/javascript'])
+for(const name of ['choices','impact','dashboard','brief','recall','followup','advice-ui','log','model-picker','jobs-ui','help'])files.set('/'+name+'.js',[name+'.js','text/javascript'])
 files.set('/dashboard.css',['dashboard.css','text/css'])
+const guideImages=new Set([
+  '01-inbox-multirepo.png',
+  '02-case-desk-decision.png',
+  '03-openshell-verification.png',
+  '04-followup-pr-handoff.png',
+  '05-activity-log.png',
+  '06-settings-repos-models.png',
+  '07-settings-openshell-themes.png'
+])
 
 function clipTitle(text,max=56){
   const s=String(text||'').trim().replace(/\s+/g,' ')
@@ -256,6 +265,11 @@ createServer(async(req,res)=>{
       if(path==='/custom-theme.css'){
         const db=activeDb()
         return res.writeHead(200,{'Content-Type':'text/css; charset=utf-8'}).end(db.customThemeCss())
+      }
+      if(path.startsWith('/guide/')){
+        const imgName=path.slice('/guide/'.length)
+        if(!guideImages.has(imgName))return res.writeHead(404).end()
+        return res.writeHead(200,{'Content-Type':'image/png'}).end(readFileSync(new URL('guide/'+imgName,import.meta.url)))
       }
       const file=files.get(path)
       if(!file)return res.writeHead(404).end()

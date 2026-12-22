@@ -137,8 +137,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);background:var
 @media(max-width:965px){
   .grid{grid-template-columns:100%;gap:18px}
   .top{flex-wrap:wrap;gap:0;justify-content:space-between;padding-top:6px}
-  nav{order:3;justify-content:space-between;width:100%}
-  nav a{padding:8px 3px 6px;font-size:clamp(13px,3.8vw,15px)}
+  nav{order:3;justify-content:space-between;width:100%;gap:2px}
+  nav a{padding:8px 2px 6px;font-size:clamp(11.5px,3.25vw,14.5px);white-space:nowrap}
   .brand{font-size:19px}
   .mode{font-size:12px}
   main{padding:4px 0 46px}
