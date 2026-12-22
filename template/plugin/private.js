@@ -2,14 +2,99 @@ import {execFile,spawn} from 'node:child_process'
 import {promisify} from 'node:util'
 
 const exec=promisify(execFile)
-async function read(path){
-  try{
-    const {stdout}=await exec('gh',['api','--hostname','github.com','--method','GET',path],
-      {timeout:14000,maxBuffer:6000000})
-    return JSON.parse(stdout)
-  }catch{
-    throw Error('Private GitHub read failed. Check gh access, the thread number and API limits.')
+const META_CACHE_TTL_MS=30000
+const SEARCH_GAP_MS=350
+const readCache=new Map()
+let searchQueue=Promise.resolve()
+let lastSearchAt=0
+
+export function resetReadCache(){
+  readCache.clear()
+  lastSearchAt=0
+}
+
+function isCacheableRead(path){
+  return /^repos\/[-\w]+\/[\w][\w.-]*(?:\/commits\/[^?]+)?$/i.test(path)
+}
+
+function isComparePath(path){
+  return /^repos\/[-\w]+\/[\w][\w.-]*\/compare\/[\w.-]+\.\.\.[a-f0-9]{40}(?:\?per_page=1)?$/i.test(path)
+}
+
+export function classifyGhError(err,path=''){
+  const stderr=String(err?.stderr||'')
+  const msg=String(err?.message||'')
+  const combined=(stderr+'\n'+msg).trim()
+  const isSearch=String(path||'').startsWith('search/')
+  if(err?.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER'||/\bENOBUFS\b|maxBuffer/i.test(combined)){
+    const e=Error('GitHub response exceeded buffer limit for '+path+'.')
+    e.code='ENOBUFS'
+    return e
   }
+  if(/secondary rate limit|abuse detection|\b429\b|too many requests/i.test(combined)){
+    const e=Error(isSearch
+      ?'GitHub Search rate limit reached — wait ~60s and retry.'
+      :'GitHub secondary rate limit reached — wait a moment and retry.')
+    e.rateLimited=true
+    e.retryable=true
+    return e
+  }
+  if(/api rate limit exceeded|rate limit|x-ratelimit-remaining:\s*0/i.test(combined)){
+    const e=Error(isSearch
+      ?'GitHub Search rate limit reached (30 req/min) — wait ~60s and retry.'
+      :'GitHub API rate limit reached — wait and retry.')
+    e.rateLimited=true
+    return e
+  }
+  return Error('Private GitHub read failed. Check gh access, the thread number and API limits.')
+}
+
+async function paceSearch(gapMs=SEARCH_GAP_MS){
+  const run=searchQueue.then(async()=>{
+    const wait=lastSearchAt+gapMs-Date.now()
+    if(wait>0)await new Promise(r=>setTimeout(r,wait))
+    lastSearchAt=Date.now()
+  })
+  searchQueue=run.catch(()=>{})
+  return run
+}
+
+export async function runGhRead(path,{execFn=exec,sleep=ms=>new Promise(r=>setTimeout(r,ms)),searchGapMs=SEARCH_GAP_MS}={}){
+  const cacheable=isCacheableRead(path)
+  if(cacheable){
+    const hit=readCache.get(path)
+    if(hit&&Date.now()-hit.at<META_CACHE_TTL_MS)return hit.data
+  }
+  const isSearch=path.startsWith('search/')
+  const compactCompare=isComparePath(path)
+  const reqPath=compactCompare&&!path.includes('?')?path+'?per_page=1':path
+  const args=['api','--hostname','github.com','--method','GET']
+  if(compactCompare)args.push('--jq','{status,ahead_by,behind_by}')
+  args.push(reqPath)
+
+  for(let attempt=0;attempt<2;attempt++){
+    if(isSearch)await paceSearch(searchGapMs)
+    try{
+      const {stdout}=await execFn('gh',args,{timeout:14000,maxBuffer:10000000})
+      const parsed=JSON.parse(stdout)
+      if(cacheable){
+        if(readCache.size>=64)readCache.delete(readCache.keys().next().value)
+        readCache.set(path,{at:Date.now(),data:parsed})
+      }
+      return parsed
+    }catch(err){
+      const classified=classifyGhError(err,path)
+      if(classified.retryable&&attempt===0){
+        await sleep(2500)
+        continue
+      }
+      throw classified
+    }
+  }
+}
+
+async function read(path){
+  return runGhRead(path)
 }
 function write(method,path,body){
   return new Promise((resolve,reject)=>{
@@ -71,7 +156,7 @@ function isAllowedSearch(params,repoLower){
   return true
 }
 
-const allowedRepoReadRel=/^(issues\/\d+(\/(comments\?per_page=100&page=\d+|timeline\?per_page=100(&page=[1-9]\d*)?))?|pulls\/\d+(\/files\?per_page=100)?|compare\/[\w.-]+\.\.\.[a-f0-9]{40})$/
+const allowedRepoReadRel=/^(issues\/\d+(\/(comments\?per_page=100&page=\d+|timeline\?per_page=100(&page=[1-9]\d*)?))?|pulls\/\d+(\/files\?per_page=100)?|compare\/[\w.-]+\.\.\.[a-f0-9]{40}(\?per_page=1)?)$/
 
 // The operator pins one repository at launch. No shell, browser credentials,
 // arbitrary API endpoint, or user-supplied GitHub search expression.

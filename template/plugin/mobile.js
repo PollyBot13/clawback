@@ -3,7 +3,7 @@ import {draftCopy} from './brief.js'
 import {editor} from './editor.js'
 import {clearGroupEdit,counters,dashboard,evidence,followPicker,followQueue,joinControl,nextFollowUpHref,picker,savedCard,savedCase,savedPicker,selectGroupChoice,threadFollowRoute} from './dashboard.js'
 import {followUpCard,followUpCase,renderMulticolorProgress} from './followup.js'
-import {initJobsBar} from './jobs-ui.js'
+import {hasRunningJobs,initJobsBar,refreshJobs} from './jobs-ui.js'
 import {renderLogPage} from './log.js'
 import {renderModelPicker} from './model-picker.js'
 import {recallDecisions} from './recall.js'
@@ -1223,7 +1223,7 @@ async function render(refresh=false){
   }
   if(n===turn()){main.focus();window.scrollTo(0,0)}
 }
-window.onhashchange=()=>render()
+window.onhashchange=()=>{if(hasRunningJobs())refreshJobs();render()}
 window.addEventListener('clawback:repo-switched',ev=>{
   const target=ev.detail?.href||'#home'
   if(location.hash===target)render(true)

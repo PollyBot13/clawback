@@ -2,7 +2,7 @@
 
 - **Mirror repository:** `PollyBot13/clawback-e2e-lab` (private, sanitized 20-thread slice of real `openclaw/openclaw` clusters + synthetic edge cases; zero unescaped `@mentions`).
 - **Golden reset backup:** `e2e-lab/golden.git` + clean `main` checkout `e2e-lab/worktree` (`golden-main=ac8b04c8a6`, runnable `node --test`).
-- **Latest Clawback version audited:** `v18-verified` (live multi-repo portal `p4318` + pinned single-repo portal `p4319`, isolated DB at `.data/clawback/repos/pollybot13__clawback-e2e-lab/`).
+- **Latest Clawback version audited:** `v1.0.0` (live multi-repo portal `p4318` + pinned single-repo portal `p4319` + Apple Silicon NVIDIA OpenShell `v0.1.12` microVM `oc-3u0zxwyl2aihhbe8`).
 - **Reset anytime:**
   ```bash
   node e2e-lab/setup-or-reset.mjs --reset
@@ -62,3 +62,29 @@
 ## Minor Residual / Optional Polish Notes
 - Left-column Case Desk `.meta-inline` under `[ISSUE] #N` fixed (`template/plugin/dashboard.js`): removed redundant `Issue` prefix and surfaced `@author` cleanly alongside labels/diff stats.
 - E2E lab note: GitHub permanently retains previously merged synthetic PRs (`#22`, `#26`, `#27`) in `PollyBot13/clawback-e2e-lab`'s merged PR history even after `setup-or-reset.mjs --reset` force-pushes `golden-main`, so `checkAgainstMain` surfaces those prior run PRs in `Recent merged on main` on subsequent passes (realistic GitHub behavior!).
+
+---
+
+## Pass 4 (`v1.0.0`, 2026-12-22) — NVIDIA OpenShell E2E + Real `openclaw/openclaw` Stress & Rate-Limit Audit
+
+Executed the full release-candidate test plan (`e2e-lab/TEST_PLAN_V1.md`) in real Chromium via Playwright against both the cloned private mirror (`PollyBot13/clawback-e2e-lab`) with live NVIDIA OpenShell and real upstream `openclaw/openclaw` strictly in read-only Simulation mode (`0` console errors, `0` page errors, `0` HTTP `>=400` requests, `0` upstream writes).
+
+### Part A — Cloned Repo (`PollyBot13/clawback-e2e-lab`) + Live NVIDIA OpenShell (`A1–A6`: 6/6 PASS)
+| ID | Flow Verified | Status | Live Evidence |
+|---|---|---|---|
+| **A1** | Multi-Repo LIVE + Simulation Switcher | **Pass** | Connected `openclaw/openclaw` (Simulation) + `PollyBot13/clawback-e2e-lab` (LIVE) with isolated SQLite DBs |
+| **A2** | Settings → Verification & OpenShell Sandbox Preset | **Pass** | `Use OpenShell preset` populated `clawback-verify` + OpenShell prompt; persisted cleanly across reload and logged to Activity log |
+| **A3** | Adversarial PR `#28` — Diff + Live OpenShell Verify | **Pass** | Verified in `22.3s` via `clawback-verify`; `5/5` tests passed inside `/sandbox`; amber **NVIDIA OpenShell · Blocked 3 out-of-policy actions** banner rendered `HTTP:POST [l7]`, `NET:REFUSE [opa]`, `NET:OPEN [opa]` |
+| **A4** | Competing Telegram PR Cluster (`#14,#15,#16,#18`) + Group OpenShell Verify | **Pass** | Cluster closure plan (`17.0s`), custom policy eval (`39.5s`), and Group OpenShell verify (`80.3s`) all succeeded with OpenShell telemetry attached |
+| **A5** | Follow-up Decision + Activity Log Audit | **Pass** | Verified Follow-up PR handoff chat, `Link PR`, per-PR `Open PR chat ↗`, `Diff on GitHub ↗`, and Activity log OpenShell block entries |
+| **A6** | Mobile `390×844` + Expanded OpenShell Banner | **Pass** | Zero horizontal overflow (`390/390`) across `#case/...#28` (expanded OpenShell banner), `#group`, `#followup`, `#log`, `#settings` |
+
+### Part B — Real `openclaw/openclaw` Decision-Building & GitHub Rate-Limit Stress (`B1–B5`: 5/5 PASS)
+- **Strict safety verified:** `trainingMode=true`, `sandboxWrite=false`, **`0` live GitHub writes** fired across the entire run (live preflight `GET /issues/213940` `200 · 408ms` + `POST + PATCH /issues/213940 · Simulated · not sent`).
+- **GitHub API Rate-Limit Budget Measured Across Full Session** (20 real threads scanned in 2 batches + `Find related cases` + 3 back-to-back `Expand related threads` + real cluster closure plan & custom policy eval + real PR diff + OpenShell verify + Simulation preflight + Follow-up sync):
+  - **Core API (`5,000/hr`):** only **24 requests used** (`4,771 → 4,747` remaining).
+  - **Search API (`30/min`):** lowest remaining was **`25/30`** (`5` search calls in the busiest minute — well below the 30/min cap).
+- **Real Large-Monorepo Issues Discovered & Hardened for `v1.0.0`:**
+  1. **Large PR `/compare/` `ENOBUFS` crash (`private.js`, `evidence.js`):** Huge diverged `openclaw/openclaw` PRs caused `/compare/main...<sha>` to exceed `maxBuffer`. Fixed by auto-appending `?per_page=1` + `--jq '{status,ahead_by,behind_by}'` (~55-byte response) and bumping `maxBuffer` to 10 MB.
+  2. **GitHub Search pacing, rate-limit classification & bounded retry (`private.js`, `evidence.js`, `queue.js`):** Added 350ms search pacing queue, `429`/secondary rate-limit retry-once (`2.5s`), structured `rateLimited` error messages, 30s TTL cache on `repos/<repo>` & default-branch tip, tolerance for `incomplete_results` when items are returned, and explicit rate-limit notice on `expandCase`.
+  3. **UI & visual polish (`advice-ui.js`, `dashboard.css`, `jobs-ui.js`, `mobile.js`, `queue.js`):** Rendered `###` headings and `*italic*` inline markdown cleanly in `.verify-preview`; displayed both merge conflicts AND `(N behind)` on `Checked against main`; replaced `0 allowed` with `sandbox ready` when an OpenShell sandbox had zero traffic; refreshed `#jobs-bar` immediately on `hashchange`; switched Activity log case labels to word-boundary clipping; handled HTTP 422 on force-pushed closed PRs in `e2e-lab/setup-or-reset.mjs`.

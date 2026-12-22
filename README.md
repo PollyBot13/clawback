@@ -8,7 +8,7 @@ Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk 
 
 ---
 
-## Key Capabilities (`v0.19.0`)
+## Key Capabilities (`v1.0.0`)
 
 - **Multi-Repo Decision Desk:** Connect and switch between multiple GitHub repositories in one Portal, each with an isolated SQLite register (`.data/clawback/repos/<slug>/queue.sqlite`), plus optional single-repo pinned mode (`CLAWBACK_PRIVATE_REPO`).
 - **Simulation vs. Live Execution:** Read-only repos (e.g., `openclaw/openclaw`) automatically run in **Simulation mode** (full local workflow + live read-only GitHub preflight checks + zero writes). Write-capable repos gate every live write (close, reply, split scope, Follow-up batch) behind an explicit **Live Confirm Bar**, idempotency markers, lock checks, and **PR head-SHA drift guards**.
@@ -89,8 +89,8 @@ Useful environment variables:
 **Option A — Full Clawback Agent Template (recommended for ClawHub):**
 ```bash
 openclaw templates validate template
-openclaw templates build template --out clawback-0.18.0.claw.tgz
-openclaw templates add ./clawback-0.18.0.claw.tgz
+openclaw templates build template --out clawback-1.0.0.claw.tgz
+openclaw templates add ./clawback-1.0.0.claw.tgz
 ```
 
 **Option B — Install as a Gateway Code Plugin (adds `clawback_*` tools to existing agents):**
@@ -119,7 +119,7 @@ Clawback separates authority into two explicit boundaries:
 ## Testing & Reproducible E2E Lab
 
 ```bash
-# 104 Node unit & integration tests (zero network calls)
+# 105 Node unit & integration tests (zero network calls)
 node --test
 
 # Headless Playwright browser smoke suites

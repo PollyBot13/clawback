@@ -588,6 +588,8 @@ textarea{field-sizing:content;max-height:70svh}
 .verify-attach textarea{margin:6px 0 0;font-size:13.5px;min-height:68px}
 .verify-summary-box,.verify-preview{margin:6px 0;padding:10px 12px;border-radius:var(--radius-sm);background:var(--card);border:1px solid var(--border);font-size:13px;line-height:1.5;color:var(--text);max-height:290px;overflow:auto}
 .verify-preview p{margin:0 0 6px;font-size:13px;line-height:1.5}
+.verify-preview h4.verify-heading{margin:9px 0 4px;font-size:13px;font-weight:660;color:var(--text-strong);line-height:1.38}
+.verify-preview h4.verify-heading:first-child{margin-top:0}
 .verify-preview p:last-child,.verify-preview pre:last-child,.verify-preview ul:last-child{margin-bottom:0}
 .verify-preview ul{margin:4px 0 8px;padding-left:18px}
 .verify-preview li{margin:2px 0;font-size:12.5px}

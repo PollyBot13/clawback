@@ -18,6 +18,13 @@ export const actions=Object.keys(prompts).filter(action=>action!=='Other outcome
 const now=()=>new Date().toISOString()
 const sourceList=p=>[p.url,...p.comments.map(c=>c.url)]
 const clean=value=>typeof value==='string'?value.trim():''
+function clipLabel(value,max=72){
+  const s=clean(value).replace(/\s+/g,' ')
+  if(s.length<=max)return s
+  const cut=s.slice(0,max)
+  const sp=cut.lastIndexOf(' ')
+  return (sp>max*0.55?cut.slice(0,sp):cut).replace(/[,:;.\-–—]+$/,'')+'…'
+}
 function required(value,label){
   const s=clean(value)
   if(!s || s.length>3000)throw Error('Provide '+label+' (1–3,000 characters).')
@@ -762,7 +769,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       const sandbox=input?.sandbox||verification?.sandbox||null
       verification={summary:input.verification.trim().slice(0,4000),at:now(),...(sandbox?{sandbox}:{})}
       writeSetting('groupVerification',{...verMap,[group.id]:verification,['family:'+group.family]:verification})
-      logEvent({source:'database',action:'Recorded main verification findings for shared case',target:group.question.slice(0,60),effect:'executed',status:'ok'})
+      logEvent({source:'database',action:'Recorded main verification findings for shared case',target:clipLabel(group.question,60),effect:'executed',status:'ok'})
     }
     progress('Checking PRs & recent merges against default branch')
     const seedItem=group.items.find(i=>i.type!=='PR'&&!i.exclusion)||group.items[0]
@@ -914,7 +921,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     if(!seedsToProbe.length)seedsToProbe.push(seedRow.packet)
 
     const mergedCandidates=new Map()
-    const aggStats={explicitRefs:0,crossRefs:0,hop2Refs:0,searchHits:0,totalFound:0}
+    const aggStats={explicitRefs:0,crossRefs:0,hop2Refs:0,searchHits:0,totalFound:0,rateLimited:false}
     for(const sp of seedsToProbe){
       const disc=await discoverRelated({
         repo,seedPacket:sp,maxCandidates:Math.min(55,maxThreads+18),depth,includeSearch,progress,signal:options.signal
@@ -923,6 +930,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       aggStats.crossRefs+=disc.stats.crossRefs
       aggStats.hop2Refs+=disc.stats.hop2Refs
       aggStats.searchHits+=disc.stats.searchHits
+      if(disc.stats.rateLimited)aggStats.rateLimited=true
       for(const c of disc.candidates){
         const k=repo.toLowerCase()+'#'+c.id
         if(k===seedRow.packet.key||existingGroupKeys.has(k)||otherGroupKeys.has(k))continue
@@ -937,7 +945,9 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       return {
         seedKey:seedRow.packet.key,repo,added:0,members:0,exceptions:0,dropped:0,
         groupId:targetGroup?.id||null,stats:aggStats,
-        message:'Checked timeline cross-references and open search — no other open related issues or PRs found for #'+seedRow.packet.id+'.'
+        message:aggStats.rateLimited
+          ?'GitHub Search rate limit paused keyword search — no open timeline/reference links found for #'+seedRow.packet.id+'. Retry in ~60s.'
+          :'Checked timeline cross-references and open search — no other open related issues or PRs found for #'+seedRow.packet.id+'.'
       }
     }
 
@@ -1294,7 +1304,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       if(!g)throw Error('Shared case not found.')
       groupRef=g
       repo=g.repo
-      label=g.question.slice(0,75)
+      label=clipLabel(g.question,72)
       href='#group/'+g.id
       seedItem=g.items.find(i=>i.type!=='PR'&&!i.exclusion)||g.items[0]
       prItems=g.items.filter(i=>i.type==='PR').slice(0,5)

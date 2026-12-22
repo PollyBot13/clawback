@@ -66,7 +66,7 @@ export async function scan({repo,order='oldest',limit=2,includePRs=false,number,
     const query='repo:'+repo+' is:open'+(includePRs===true?'':' is:issue')
     const result=number?{items:[await get('repos/'+repo+'/issues/'+number)],total_count:1}:
       await get('search/issues?'+new URLSearchParams({q:query,sort,order:direction,per_page:limit,page}))
-    if(result.incomplete_results)throw Error('Partial GitHub search. Retry later.')
+    if(result.incomplete_results&&!(Array.isArray(result.items)&&result.items.length))throw Error('Partial GitHub search. Retry later.')
     for(const item of result.items){
       const pr=!!item.pull_request
       if(number&&(item.state!=='open'||item.number!==number))throw Error('Choose an open issue or PR in this repository.')
@@ -154,7 +154,7 @@ async function fetchTimelineXrefs(repo,issueId,maxPages,get,signal){
 // plus targeted same-repo open search hits so a single seed expands into a complete decision case.
 export async function discoverRelated({repo,seedPacket,maxCandidates=48,depth=2,includeSearch=true,progress=()=>{},signal},get=github){
   const candidates=new Map()
-  const stats={explicitRefs:0,crossRefs:0,hop2Refs:0,searchHits:0,totalFound:0}
+  const stats={explicitRefs:0,crossRefs:0,hop2Refs:0,searchHits:0,totalFound:0,rateLimited:false}
   const addCandidate=(item,via,linkedFrom=null)=>{
     if(!item||item.state!=='open'||!Number.isSafeInteger(item.number)||item.number===seedPacket.id)return
     const prev=candidates.get(item.number)
@@ -227,8 +227,10 @@ export async function discoverRelated({repo,seedPacket,maxCandidates=48,depth=2,
           if(item.number!==seedPacket.id&&!candidates.has(item.number))stats.searchHits++
           addCandidate(item,'title-search')
         }
-      }catch{}
-      if(stats.searchHits<6&&broadQuery&&candidates.size<maxCandidates){
+      }catch(err){
+        if(err?.rateLimited||/rate limit|429/i.test(String(err?.message||'')))stats.rateLimited=true
+      }
+      if(!stats.rateLimited&&stats.searchHits<6&&broadQuery&&candidates.size<maxCandidates){
         progress('Broadening search for “'+broadQuery+'”')
         try{
           const q='repo:'+repo+' is:open '+broadQuery
@@ -237,7 +239,9 @@ export async function discoverRelated({repo,seedPacket,maxCandidates=48,depth=2,
             if(item.number!==seedPacket.id&&!candidates.has(item.number))stats.searchHits++
             addCandidate(item,'keyword-search')
           }
-        }catch{}
+        }catch(err){
+          if(err?.rateLimited||/rate limit|429/i.test(String(err?.message||'')))stats.rateLimited=true
+        }
       }
     }
   }
@@ -339,7 +343,7 @@ export async function checkAgainstMain({repo,seedItem=null,prItems=[]},get=githu
       let behindBy=null, aheadBy=null, compareStatus=null
       if(live?.head?.sha&&defaultBranch){
         try{
-          const cmp=await get('repos/'+repo+'/compare/'+encodeURIComponent(defaultBranch)+'...'+encodeURIComponent(live.head.sha))
+          const cmp=await get('repos/'+repo+'/compare/'+encodeURIComponent(defaultBranch)+'...'+encodeURIComponent(live.head.sha)+'?per_page=1')
           if(typeof cmp?.behind_by==='number')behindBy=cmp.behind_by
           if(typeof cmp?.ahead_by==='number')aheadBy=cmp.ahead_by
           if(typeof cmp?.status==='string')compareStatus=cmp.status

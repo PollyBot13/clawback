@@ -1,6 +1,6 @@
 # Clawback — a decision is not a resolution
 
-> **Updated for `v0.18.0` (21 December 2026):** The core product principles below now power the live multi-repo Decision Desk, background OpenClaw jobs (`Verify against main`, `Evaluate policy`, `Compare options`), Follow-up PR handoffs (`Open PR handoff chat ↗`, per-PR `Open PR chat ↗`, `clawback_link_pr`), Simulation vs. guarded Live execution (with Live Confirm Bars, lock checks, and PR head-SHA drift recovery), and append-only Activity Log. See [`README.md`](README.md) and [`e2e-lab/TEST_MATRIX.md`](e2e-lab/TEST_MATRIX.md) for current architecture and 3-pass E2E proof.
+> **Updated for `v1.0.0` (22 December 2026):** The core product principles below power the live multi-repo Decision Desk, background OpenClaw jobs (`Verify against main`, `Evaluate policy`, `Compare options`), NVIDIA OpenShell microVM verification & OCSF policy-block telemetry, Follow-up PR handoffs (`Open PR handoff chat ↗`, per-PR `Open PR chat ↗`, `clawback_link_pr`), Simulation vs. guarded Live execution (with Live Confirm Bars, lock checks, PR head-SHA drift recovery, and GitHub rate-limit / large-monorepo compare hardening), and append-only Activity Log. See [`README.md`](README.md) and [`e2e-lab/TEST_MATRIX.md`](e2e-lab/TEST_MATRIX.md) for current architecture and 4-pass E2E proof.
 
 Design check, 18 December 2026. Compared with the user-supplied RoboClaw implementation plan 2.3.1, dashboard 2.2, workflow 2.1 (13 December). This is an independent single-operator slice, not the team service.
 

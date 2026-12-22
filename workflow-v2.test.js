@@ -1851,3 +1851,91 @@ test('OpenShell integration: parses OCSF audit logs, persists verificationAgent,
   assert.equal(stored.verification.sandbox.sandboxName,'oc-3u0zxwyl2aihhbe8')
   assert.ok(db.getLogs({source:'session'}).some(e=>e.action.includes('OpenShell blocked 2 policy violations')))
 })
+
+test('v1.0 GitHub hardening: compact /compare/?per_page=1, rate-limit classification + retry-once, meta cache, partial search tolerance, and rateLimited discovery',async()=>{
+  const {classifyGhError,privateReader,repoReader,resetReadCache,runGhRead}=await import('./template/plugin/private.js')
+  const {discoverRelated,scan}=await import('./template/plugin/evidence.js')
+
+  resetReadCache()
+  // 1. /compare/ path automatically appends ?per_page=1 and --jq '{status,ahead_by,behind_by}' to prevent ENOBUFS on large PRs
+  const calls=[]
+  const sha='089c347c134aa4009622bedebf311d2b923c9bea'
+  const cmp=await runGhRead('repos/openclaw/openclaw/compare/main...'+sha,{
+    execFn:async(_cmd,args)=>{
+      calls.push(args)
+      return {stdout:JSON.stringify({status:'diverged',ahead_by:1,behind_by:512})}
+    },
+    sleep:async()=>{},
+    searchGapMs:0
+  })
+  assert.equal(cmp.behind_by,512)
+  assert.ok(calls[0].includes('--jq')&&calls[0].includes('{status,ahead_by,behind_by}'))
+  assert.ok(calls[0][calls[0].length-1].endsWith('?per_page=1'))
+
+  // 2. privateReader & repoReader accept compare/<base>...<sha>?per_page=1
+  const mockApi=async p=>p==='repos/owner/repo'?{full_name:'owner/repo',private:true,default_branch:'main'}:{status:'behind',ahead_by:0,behind_by:9}
+  const pr=await privateReader('owner/repo',mockApi)
+  const rr=await repoReader('owner/repo',mockApi)
+  assert.equal((await pr('repos/owner/repo/compare/main...'+sha+'?per_page=1')).behind_by,9)
+  assert.equal((await rr('repos/owner/repo/compare/main...'+sha+'?per_page=1')).behind_by,9)
+
+  // 3. Error classification for primary rate limit, secondary 429, and ENOBUFS
+  const e429=classifyGhError({stderr:'gh: You have exceeded a secondary rate limit (HTTP 429)'},'search/issues?q=test')
+  assert.equal(e429.rateLimited,true)
+  assert.equal(e429.retryable,true)
+  assert.match(e429.message,/Search rate limit/)
+  const ePrimary=classifyGhError({stderr:'API rate limit exceeded for user ID 1'},'repos/openclaw/openclaw')
+  assert.equal(ePrimary.rateLimited,true)
+  assert.equal(Boolean(ePrimary.retryable),false)
+  const eBuf=classifyGhError({code:'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'},'repos/openclaw/openclaw/compare/main...'+sha)
+  assert.equal(eBuf.code,'ENOBUFS')
+
+  // 4. Secondary rate limit triggers bounded retry-once and succeeds on 2nd attempt
+  let attempts=0, sleptMs=0
+  const searchRes=await runGhRead('search/issues?q=repo:openclaw/openclaw+is:open',{
+    execFn:async()=>{
+      attempts++
+      if(attempts===1){
+        const err=Error('Command failed')
+        err.stderr='HTTP 429: secondary rate limit'
+        throw err
+      }
+      return {stdout:JSON.stringify({items:[{number:42}]})}
+    },
+    sleep:async ms=>{sleptMs=ms},
+    searchGapMs:0
+  })
+  assert.equal(attempts,2)
+  assert.equal(sleptMs,2500)
+  assert.equal(searchRes.items[0].number,42)
+
+  // 5. 30s TTL cache avoids duplicate GET repos/<repo> calls
+  let metaCalls=0
+  const metaExec=async()=>{metaCalls++;return {stdout:JSON.stringify({full_name:'openclaw/openclaw',default_branch:'main'})}}
+  await runGhRead('repos/openclaw/openclaw',{execFn:metaExec})
+  await runGhRead('repos/openclaw/openclaw',{execFn:metaExec})
+  assert.equal(metaCalls,1)
+  resetReadCache()
+
+  // 6. scan() tolerates incomplete_results when items are present, rejects when items are empty
+  const partialWithItems=await scan({repo:'openclaw/openclaw',limit:1},async p=>{
+    if(p.startsWith('search/issues?'))return {incomplete_results:true,total_count:1,items:[{number:77,state:'open',title:'Real issue',body:'hi',created_at:'2026-12-22T00:00:00Z',updated_at:'2026-12-22T00:00:00Z',labels:[],user:{login:'dev'},comments:0}]}
+    return []
+  })
+  assert.equal(partialWithItems.length,1)
+  await assert.rejects(scan({repo:'openclaw/openclaw',limit:1},async()=>({incomplete_results:true,total_count:0,items:[]})),/Partial GitHub search/)
+
+  // 7. discoverRelated surfaces stats.rateLimited instead of silently hiding GitHub Search rate limits
+  const disc=await discoverRelated({
+    repo:'openclaw/openclaw',
+    seedPacket:{id:100,repo:'openclaw/openclaw',title:'Fix telegram forum topic deletion race',body:'Details',comments:[]}
+  },async p=>{
+    if(p.startsWith('search/issues?')){
+      const err=Error('GitHub Search rate limit reached (30 req/min) — wait ~60s and retry.')
+      err.rateLimited=true
+      throw err
+    }
+    return []
+  })
+  assert.equal(disc.stats.rateLimited,true)
+})

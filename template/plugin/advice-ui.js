@@ -41,9 +41,13 @@ function renderMainCheckLine(box,mc){
   const parts=[]
   if(mc.mainSha)parts.push('Checked against '+(mc.defaultBranch||'main')+' ('+mc.mainSha+')')
   const dirty=(mc.prChecks||[]).filter(p=>p.mergeable===false||p.mergeableState==='dirty')
-  const behind=(mc.prChecks||[]).filter(p=>Number.isFinite(p.behindBy)&&p.behindBy>0)
-  if(dirty.length)parts.push(dirty.map(p=>'#'+p.id).join(', ')+' has merge conflicts')
-  else if(behind.length)parts.push(behind.map(p=>'#'+p.id+' ('+p.behindBy+' behind)').join(', '))
+  const dirtyIds=new Set(dirty.map(p=>p.id))
+  const behindOnly=(mc.prChecks||[]).filter(p=>!dirtyIds.has(p.id)&&Number.isFinite(p.behindBy)&&p.behindBy>0)
+  if(dirty.length){
+    const txt=dirty.map(p=>'#'+p.id+(Number.isFinite(p.behindBy)&&p.behindBy>0?' ('+p.behindBy+' behind)':'')).join(', ')
+    parts.push(txt+(dirty.length===1?' has merge conflicts':' have merge conflicts'))
+  }
+  if(behindOnly.length)parts.push(behindOnly.map(p=>'#'+p.id+' ('+p.behindBy+' behind)').join(', '))
   if(mc.recentMerged?.length){
     parts.push('Recent merged on main: '+mc.recentMerged.slice(0,3).map(m=>'#'+m.id).join(', '))
   }
@@ -51,13 +55,14 @@ function renderMainCheckLine(box,mc){
 }
 
 function appendInlineMarkdown(parent,text){
-  const re=/(\*\*[^*]+\*\*|`[^`]+`)/g
+  const re=/(\*\*[^*\n]+\*\*|`[^`\n]+`|\*(?!\s)[^*\n]+(?<!\s)\*)/g
   let last=0, m
   while((m=re.exec(text))!==null){
     if(m.index>last)parent.append(text.slice(last,m.index))
     const tok=m[0]
     if(tok.startsWith('**'))el(parent,'strong',tok.slice(2,-2))
-    else el(parent,'code',tok.slice(1,-1))
+    else if(tok.startsWith('`'))el(parent,'code',tok.slice(1,-1))
+    else el(parent,'em',tok.slice(1,-1))
     last=m.index+tok.length
   }
   if(last<text.length)parent.append(text.slice(last))
@@ -83,6 +88,13 @@ function renderFormattedSummary(parent,md){
     }
     if(inCode){codeLines.push(raw);continue}
     if(!trimmed){flushUl();continue}
+    const headingMatch=trimmed.match(/^#{1,4}\s+(.+)$/)
+    if(headingMatch){
+      flushUl()
+      const h=el(box,'h4',null,'verify-heading')
+      appendInlineMarkdown(h,headingMatch[1].trim())
+      continue
+    }
     if(/^[-*•]\s+/.test(trimmed)){
       if(!ul)ul=el(box,'ul')
       const li=el(ul,'li')
@@ -109,7 +121,8 @@ function renderOpenShellBanner(parent,sandbox){
   const metaParts=[]
   if(sandbox.sandboxName)metaParts.push(sandbox.sandboxName)
   if(sandbox.policyHash)metaParts.push('policy '+String(sandbox.policyHash).slice(0,10))
-  if(Number.isFinite(sandbox.allowedCount))metaParts.push(sandbox.allowedCount+' allowed')
+  if(Number.isFinite(sandbox.allowedCount)&&(sandbox.allowedCount>0||blocked>0))metaParts.push(sandbox.allowedCount+' allowed')
+  else if(sandbox.phase)metaParts.push('sandbox '+String(sandbox.phase).toLowerCase())
   if(metaParts.length)el(head,'span',metaParts.join(' · '),'openshell-meta')
   if(Array.isArray(sandbox.blockedEvents)&&sandbox.blockedEvents.length){
     const ul=el(banner,'ul',null,'openshell-events')

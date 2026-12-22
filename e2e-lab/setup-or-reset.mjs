@@ -341,10 +341,23 @@ function doReset(){
         }
         console.log(`    Recreated merged PR #${th.number} as #${created.number}`)
       }else{
-        ghApi(`repos/${REPO}/issues/${th.number}`,{
-          method:'PATCH',
-          body:{title:item.title,body:item.body,labels:item.labels||[],state:'open'}
-        })
+        try{
+          ghApi(`repos/${REPO}/issues/${th.number}`,{
+            method:'PATCH',
+            body:{title:item.title,body:item.body,labels:item.labels||[],state:'open'}
+          })
+        }catch(err){
+          if(!/422|Validation Failed/i.test(String(err?.message||'')))throw err
+          console.warn(`    WARNING: PR #${th.number} could not be reopened after force-push (HTTP 422). Recreating from ${item.branch}...`)
+          const created=ghApi(`repos/${REPO}/pulls`,{
+            method:'POST',
+            body:{title:item.title,body:item.body,head:item.branch,base:'main'}
+          })
+          if((item.labels||[]).length){
+            ghApi(`repos/${REPO}/issues/${created.number}`,{method:'PATCH',body:{labels:item.labels}})
+          }
+          console.log(`    Recreated PR #${th.number} as #${created.number}`)
+        }
       }
     }else{
       ghApi(`repos/${REPO}/issues/${th.number}`,{
