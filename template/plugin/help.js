@@ -162,7 +162,7 @@ const TOUR_SCREENS=[
     alt:'Annotated Clawback Inbox and Multi-Repo Switcher',
     callouts:[
       {n:1,color:'blue',title:'Multi-Repo & Mode Switcher',text:'Switch between connected repositories in one click. Every repo keeps an isolated SQLite register. Blue dots indicate read-only Dry run mode; red dots indicate write-enabled LIVE repos.'},
-      {n:2,color:'red',title:'Inbox Discovery Toolbar',text:'Find related cases clusters ungrouped threads; Group manually builds custom cases; + Add issue or PR pulls any #N thread on demand; Refresh & expand updates open threads and cross-references.'},
+      {n:2,color:'red',title:'Inbox Discovery Toolbar',text:'Load next cases pulls fresh unread threads from GitHub and automatically clusters & advises them in the background; + Add issue or PR pulls any #N thread on demand; Refresh & expand updates open threads and cross-references.'},
       {n:3,color:'red',title:'Uniform PR / ISSUE Thread Cards',text:'Clear PR and ISSUE badges, author handle, changed-file diff stats (+44 -0), and triage status at a glance.'},
       {n:4,color:'green',title:'Security & Protection Guards',text:'Sensitive or security-labeled threads automatically surface Security · Separate review and cannot be swept into a bulk closure without explicit human override.'}
     ]
@@ -250,7 +250,7 @@ const PLAYBOOKS=[
     title:'Playbook A · Turning 10 Competing PRs & Issues into 1 Decision (5 min)',
     steps:[
       'In Settings, scan 10 threads (Issues and PRs, Newest first or Most active).',
-      'On Inbox, click Find related cases to surface multi-thread clusters, or open one seed issue and click Expand related threads to run 2-hop timeline BFS + keyword search.',
+      'Scanning or clicking Load next cases automatically clusters overlapping issues and competing PRs into complete cases and queues OpenClaw closure plans in the background. Inside any open case, click + Add thread to case to pull another #N issue or PR in for Clawback to investigate.',
       'Trigger OpenClaw closure plan or Verify against main — both run in the floating bottom Activity Bar so you can keep triaging other threads without cancelling jobs.',
       'Click + Try your own policy to test your own architectural rule with Evaluate with OpenClaw instead of settling for the default option.',
       'Keep off-topic threads Separate (or use Split scope to spin off leftover accessibility/security needs) before recording.',

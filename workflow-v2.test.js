@@ -1159,7 +1159,7 @@ test('Follow-up lifecycle: linkDecisionPr reconciles GitHub auto-closures, apply
     chatBase:'https://desk.example/chat',
     seedFn:async({sessionKey})=>({sessionKey,sessionId:'pr-s1',seededAt:'2026-12-21T11:05:00Z'})
   })
-  assert.match(prChat.url,/\/chat\?session=agent%3Amain%3Aclawback-pr-/)
+  assert.match(prChat.url,/\/chat\?session=agent%3A(?:main|clawback)%3Aclawback-pr-/)
   assert.ok(db.getLogs({source:'session'}).some(e=>e.action.includes('Injected PR handoff chat context')))
 })
 
@@ -3017,4 +3017,182 @@ test('v1.0.9 Tailscale OpenClaw Portal: trusts exact active Gateway portal.list 
   const qJson=await qRes.json()
   assert.equal(qJson.chatBase,'https://desk-mini.tail1234.ts.net/chat')
   assert.equal(qJson.newSession,'https://desk-mini.tail1234.ts.net/new')
+})
+
+test('v1.0.10 single-use 2-minute unlock codes: hashed mode-0600 storage, single-use replay rejection, expiry, rate limit, and clawback_unlock_code tool',async t=>{
+  const tmp=mkdtempSync(join(tmpdir(),'clawback-v1010-unlock-'))
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}))
+  const {mintUnlockCode,consumeUnlockCode,startPortalServer}=await import('./template/plugin/portal-server.js')
+  const pluginMod=await import('./template/plugin/index.js')
+
+  // 1. Registered plugin tool clawback_unlock_code mints an 8-char code without exposing master portal-token
+  const registeredTools=new Map()
+  pluginMod.default.register({
+    pluginConfig:{dataDir:tmp},
+    registerTool(def){registeredTools.set(def.name,def)},
+    registerGatewayMethod(){},
+    registerCli(){},
+    registerService(){}
+  })
+  assert.ok(registeredTools.has('clawback_unlock_code'))
+  const toolOut=await registeredTools.get('clawback_unlock_code').execute('t1',{})
+  const minted=JSON.parse(toolOut.content[0].text)
+  assert.match(minted.code,/^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+  assert.equal(minted.singleUse,true)
+  assert.equal(minted.expiresInSeconds,120)
+
+  // Persisted file stores ONLY SHA-256 hash (never plaintext code) with mode 0600
+  const {readFileSync,statSync}=await import('node:fs')
+  const codesFile=join(tmp,'unlock-codes.json')
+  const rawStored=readFileSync(codesFile,'utf8')
+  assert.ok(!rawStored.includes(minted.code))
+  assert.ok(!rawStored.includes(minted.code.replace('-','')))
+  assert.equal(statSync(codesFile).mode&0o777,0o600)
+
+  // 2. Expired code is rejected cleanly
+  const past=mintUnlockCode({dir:tmp,nowMs:Date.now()-200_000,ttlMs:60_000})
+  assert.equal(consumeUnlockCode({dir:tmp,code:past.code}),false)
+
+  // 3. Portal /auth/session accepts the single-use code once, then rejects replay!
+  const port=14490+Math.floor(Math.random()*500)
+  const handle=await startPortalServer({port,dir:tmp,env:{...process.env,OPENCLAW_STATE_DIR:join(tmp,'st')}})
+  t.after(async()=>{await handle.close()})
+
+  const firstUse=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:handle.url,'Content-Type':'application/json'},
+    body:JSON.stringify({token:minted.code.toLowerCase()})
+  })
+  assert.equal(firstUse.status,200)
+  const firstJson=await firstUse.json()
+  assert.equal(firstJson.authenticated,true)
+  assert.equal(firstJson.method,'unlock_code')
+
+  // Replaying the same code fails with 401
+  const replay=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:handle.url,'Content-Type':'application/json'},
+    body:JSON.stringify({code:minted.code})
+  })
+  assert.equal(replay.status,401)
+
+  // 4. Rate limiter triggers 429 after 8 failed attempts in 60s
+  for(let i=0;i<7;i++){
+    const bad=await fetch(handle.url+'/auth/session',{
+      method:'POST',
+      headers:{Origin:handle.url,'Content-Type':'application/json'},
+      body:JSON.stringify({token:'ZZZZ-ZZZZ'})
+    })
+    assert.equal(bad.status,401)
+  }
+  const limited=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:handle.url,'Content-Type':'application/json'},
+    body:JSON.stringify({token:'ZZZZ-ZZZZ'})
+  })
+  assert.equal(limited.status,429)
+})
+
+test('v1.0.10 Load next cases (append with excludeKeys), + Add thread to case, bounded job concurrency, and untruncated errors',async t=>{
+  const tmp=mkdtempSync(join(tmpdir(),'clawback-v1010-flow-'))
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}))
+  const {createJobManager}=await import('./template/plugin/jobs.js')
+
+  const repo='acme/demo'
+  const issues=[
+    {number:1,state:'open',title:'First issue',body:'First body details',html_url:'https://github.com/acme/demo/issues/1',user:{login:'alice'},created_at:'2026-01-01T00:00:00Z',updated_at:'2026-01-01T00:00:00Z',labels:[],comments:0},
+    {number:2,state:'open',title:'Second issue',body:'Second body details',html_url:'https://github.com/acme/demo/issues/2',user:{login:'bob'},created_at:'2026-01-02T00:00:00Z',updated_at:'2026-01-02T00:00:00Z',labels:[],comments:0},
+    {number:3,state:'open',title:'Third issue',body:'Third body details',html_url:'https://github.com/acme/demo/issues/3',user:{login:'carol'},created_at:'2026-01-03T00:00:00Z',updated_at:'2026-01-03T00:00:00Z',labels:[],comments:0},
+    {number:4,state:'open',title:'Fourth PR fix',body:'Fixes #1 with clean implementation',html_url:'https://github.com/acme/demo/pull/4',pull_request:{url:'https://api.github.com/repos/acme/demo/pulls/4'},user:{login:'dave'},created_at:'2026-01-04T00:00:00Z',updated_at:'2026-01-04T00:00:00Z',labels:[],comments:0}
+  ]
+  const mockGet=async path=>{
+    if(path.startsWith('search/issues?')){
+      const qs=new URLSearchParams(path.split('?')[1])
+      const page=Number(qs.get('page')||1)
+      const per=Number(qs.get('per_page')||2)
+      return {total_count:issues.length,incomplete_results:false,items:issues.slice((page-1)*per,page*per)}
+    }
+    const mIssue=path.match(/^repos\/acme\/demo\/issues\/(\d+)$/)
+    if(mIssue)return issues.find(i=>i.number===Number(mIssue[1]))
+    if(/\/comments\?/.test(path))return []
+    const mPr=path.match(/^repos\/acme\/demo\/pulls\/(\d+)$/)
+    if(mPr)return {number:Number(mPr[1]),state:'open',changed_files:2,additions:14,deletions:3,base:{ref:'main',sha:'a'.repeat(40),repo:{full_name:'acme/demo'}},head:{sha:'b'.repeat(40)},mergeable:true,mergeable_state:'clean'}
+    if(/\/pulls\/\d+\/files/.test(path))return [{filename:'src/fix.js',additions:14,deletions:3}]
+    if(path==='repos/acme/demo')return {default_branch:'main'}
+    if(path==='repos/acme/demo/commits/main')return {sha:'abc1234567890'}
+    return []
+  }
+
+  const d=desk(join(tmp,'desk'),{reader:mockGet})
+  t.after(()=>d.close())
+
+  // 1. Initial scan loads #1 and #2; append scan skips #1/#2 and loads #3 and #4 while keeping #1/#2 in Inbox!
+  const first=await d.load({repo,order:'oldest',limit:2,includePRs:true,startPage:1})
+  assert.deepEqual(first.addedKeys,['acme/demo#1','acme/demo#2'])
+  assert.equal(first.inbox.length,2)
+
+  const next=await d.load({repo,order:'oldest',limit:2,includePRs:true,append:true})
+  assert.deepEqual(next.addedKeys,['acme/demo#3','acme/demo#4'])
+  assert.equal(next.inbox.length,4)
+
+  // 2. addThreadToCase promotes standalone #1 + PR #4 into a shared case and runs OpenClaw advice
+  const mockRun=async prompt=>{
+    if(prompt.includes('Determine how the newly added thread'))return JSON.stringify({
+      scope:'member',
+      reason:'PR #4 implements the fix requested in issue #1.',
+      question:'How should we resolve issue #1 with PR #4?',
+      answer:'Adopt PR #4 after diff verification'
+    })
+    return JSON.stringify({
+      outcome:'Adopt PR',
+      closeCategory:'Fixed on main',
+      summary:'PR #4 directly resolves issue #1.',
+      reason:'PR #4 changes src/fix.js cleanly with a focused diff.',
+      prStrategy:{verdict:'adopt_pr',candidatePr:4,summary:'Review and merge PR #4.',salvagePrs:[],prs:[{id:4,status:'candidate',note:'Clean focused fix.'}]},
+      unknowns:['Confirm unit test passes locally.'],
+      nextCheck:'Review src/fix.js diff.',
+      closeRationale:'Thank you for reporting and fixing this issue.'
+    })
+  }
+  const added=await d.addThreadToCase({sourceKey:'acme/demo#1',repo,number:4},{reader:mockGet,run:mockRun})
+  assert.ok(added.groupId)
+  assert.equal(added.scope,'member')
+  assert.equal(added.totalThreads,2)
+  assert.equal(added.advice?.outcome,'Adopt PR')
+
+  // Adding a third thread (#2) to the existing group preserves the existing group & refreshes advice
+  const mockRun2=async prompt=>{
+    if(prompt.includes('added thread #2'))return JSON.stringify({
+      scope:'partial',
+      reason:'Issue #2 touches a related edge case.'
+    })
+    return mockRun(prompt)
+  }
+  const added2=await d.addThreadToCase({groupId:added.groupId,repo,number:2},{reader:mockGet,run:mockRun2})
+  assert.equal(added2.totalThreads,3)
+  assert.equal(added2.scope,'partial')
+
+  // 3. Bounded concurrency (maxConcurrent=2) & untruncated error message (>500 chars) in createJobManager
+  const jm=createJobManager({maxConcurrent:2})
+  let peak=0, active=0
+  const sleepers=[]
+  for(let i=0;i<4;i++){
+    jm.start({dedupeKey:'p'+i,kind:'advise',pooled:true,title:'Job '+i},()=>new Promise(resolve=>{
+      active++
+      if(active>peak)peak=active
+      sleepers.push(()=>{active--;resolve({summary:'ok'})})
+    }))
+  }
+  await new Promise(r=>setTimeout(r,20))
+  assert.equal(peak,2)
+  assert.equal(sleepers.length,2)
+  while(sleepers.length){
+    sleepers.shift()()
+    await new Promise(r=>setTimeout(r,10))
+  }
+  const longMsg='Gateway error: '+'X'.repeat(600)+' END_SENTINEL'
+  const failedJob=jm.start({kind:'advise',title:'Fail check'},async()=>{throw Error(longMsg)})
+  await new Promise(r=>setTimeout(r,20))
+  const listed=jm.list().find(j=>j.id===failedJob.job.id)
+  assert.ok(listed.error.includes('END_SENTINEL'))
 })

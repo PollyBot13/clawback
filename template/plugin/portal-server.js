@@ -1,5 +1,5 @@
 import {spawn} from 'node:child_process'
-import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto'
+import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto'
 import {chmodSync,existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import {createServer} from 'node:http'
 import {homedir} from 'node:os'
@@ -11,6 +11,11 @@ import {desk} from './queue.js'
 import {createRepoManager} from './repos.js'
 
 const PORTAL_TOKEN_FILE='portal-token'
+const UNLOCK_CODES_FILE='unlock-codes.json'
+const UNLOCK_CODE_TTL_MS=120_000
+const UNLOCK_CODE_MAX_ACTIVE=5
+const UNLOCK_CODE_ALPHABET='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const UNLOCK_CODE_RAW_RE=/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$/
 const SESSION_COOKIE_NAME='clawback_sid'
 const TOKEN_RE=/^[a-f0-9]{32,128}$/i
 
@@ -52,6 +57,87 @@ export function ensurePortalToken({explicitToken='',dir='',env=process.env}={}){
     return generated
   }
   return randomBytes(32).toString('hex')
+}
+
+function normalizeUnlockCode(raw){
+  const clean=String(raw||'').trim().toUpperCase().replace(/[\s-]+/g,'')
+  return UNLOCK_CODE_RAW_RE.test(clean)?clean:''
+}
+
+function hashUnlockCode(raw8){
+  return createHash('sha256').update('clawback-unlock-v1:'+raw8).digest('hex')
+}
+
+function readUnlockEntries(dir,nowMs){
+  if(!dir)return []
+  try{
+    const p=join(dir,UNLOCK_CODES_FILE)
+    if(!existsSync(p))return []
+    const parsed=JSON.parse(readFileSync(p,'utf8'))
+    if(!Array.isArray(parsed))return []
+    return parsed.filter(e=>typeof e?.hash==='string'&&/^[a-f0-9]{64}$/.test(e.hash)&&Number.isFinite(e?.expiresAt)&&e.expiresAt>nowMs)
+  }catch{
+    return []
+  }
+}
+
+function writeUnlockEntries(dir,entries){
+  if(!dir)return
+  mkdirSync(dir,{recursive:true,mode:0o700})
+  const p=join(dir,UNLOCK_CODES_FILE)
+  writeFileSync(p,JSON.stringify(entries)+'\n',{encoding:'utf8',mode:0o600})
+  try{chmodSync(p,0o600)}catch{}
+}
+
+// Single-use, short-lived (2-minute) pairing code stored only as SHA-256 hash in mode-0600 storage.
+// Lets remote/UI users sign into the Portal from OpenClaw chat without exposing the persistent master token.
+export function mintUnlockCode({dir='',nowMs=Date.now(),ttlMs=UNLOCK_CODE_TTL_MS}={}){
+  if(!dir)throw Error('Data directory is required to mint an unlock code.')
+  const bytes=randomBytes(8)
+  let raw=''
+  for(let i=0;i<8;i++)raw+=UNLOCK_CODE_ALPHABET[bytes[i]&31]
+  const code=raw.slice(0,4)+'-'+raw.slice(4)
+  const effectiveTtl=Math.max(10_000,Math.min(300_000,Number(ttlMs)||UNLOCK_CODE_TTL_MS))
+  const expiresAt=nowMs+effectiveTtl
+  const active=readUnlockEntries(dir,nowMs)
+  active.push({hash:hashUnlockCode(raw),expiresAt})
+  writeUnlockEntries(dir,active.slice(-UNLOCK_CODE_MAX_ACTIVE))
+  return {
+    code,
+    expiresAt:new Date(expiresAt).toISOString(),
+    expiresInSeconds:Math.round(effectiveTtl/1000),
+    singleUse:true
+  }
+}
+
+export function consumeUnlockCode({dir='',code='',nowMs=Date.now()}={}){
+  const raw=normalizeUnlockCode(code)
+  if(!dir||!raw)return false
+  const targetHash=hashUnlockCode(raw)
+  const p=join(dir,UNLOCK_CODES_FILE)
+  if(!existsSync(p))return false
+  let originalLen=0
+  let entries=[]
+  try{
+    const parsed=JSON.parse(readFileSync(p,'utf8'))
+    if(Array.isArray(parsed)){
+      originalLen=parsed.length
+      entries=parsed.filter(e=>typeof e?.hash==='string'&&/^[a-f0-9]{64}$/.test(e.hash)&&Number.isFinite(e?.expiresAt)&&e.expiresAt>nowMs)
+    }
+  }catch{
+    return false
+  }
+  let matchedIdx=-1
+  for(let i=0;i<entries.length;i++){
+    if(safeEqualText(entries[i].hash,targetHash)&&matchedIdx<0)matchedIdx=i
+  }
+  if(matchedIdx>=0){
+    entries.splice(matchedIdx,1)
+    writeUnlockEntries(dir,entries)
+    return true
+  }
+  if(entries.length!==originalLen)writeUnlockEntries(dir,entries)
+  return false
 }
 
 function parseCookies(header){
@@ -391,6 +477,22 @@ export async function startPortalServer(opts={}){
     }
     return {ok:true,auth}
   }
+  const authFailures=[]
+  const AUTH_RATE_WINDOW_MS=60_000
+  const AUTH_RATE_MAX_FAILURES=8
+  const isAuthRateLimited=()=>{
+    const cutoff=Date.now()-AUTH_RATE_WINDOW_MS
+    while(authFailures.length&&authFailures[0]<=cutoff)authFailures.shift()
+    return authFailures.length>=AUTH_RATE_MAX_FAILURES
+  }
+  const recordAuthFailure=()=>{
+    const nowMs=Date.now()
+    const cutoff=nowMs-AUTH_RATE_WINDOW_MS
+    while(authFailures.length&&authFailures[0]<=cutoff)authFailures.shift()
+    authFailures.push(nowMs)
+  }
+  const clearAuthFailures=()=>{authFailures.length=0}
+
   const privateRepo=opts.privateRepo!==undefined?opts.privateRepo:env.CLAWBACK_PRIVATE_REPO
   const sandboxWriteEnabled=opts.sandboxWrite!==undefined?Boolean(opts.sandboxWrite):env.CLAWBACK_SANDBOX_WRITE==='1'
   const tailscaleHttpsControl=(gwMeta.tailscaleMode==='serve'||gwMeta.tailscaleMode==='funnel')
@@ -416,7 +518,7 @@ export async function startPortalServer(opts={}){
   const managedByGateway=Boolean(opts.managedByGateway)
 
   const repoMgr=await createRepoManager(dir,{actor,privateRepo,adapters:privateRepo?{reader,writer}:null})
-  const jobs=createJobManager()
+  const jobs=createJobManager({maxConcurrent:2})
   let sandbox,practice,running,draftRunning
   let readinessCache=null
   let readinessAt=0
@@ -447,6 +549,69 @@ export async function startPortalServer(opts={}){
     return {kind:'task',repo,title:'OpenClaw task',href:'#home'}
   }
 
+  function queueAutoAdviceForGroup(db,groupId,{force=false}={}){
+    if(!groupId)return null
+    const st=db.list()
+    const g=st.groups.find(x=>x.id===groupId)
+    if(!g)return null
+    if(!force&&g.advice)return null
+    return startBackgroundJob(db,{kind:'advise',targetKind:'group',id:groupId})
+  }
+  function queueAutoAdviceForThread(db,key,{force=false}={}){
+    if(!key)return null
+    const st=db.list()
+    const row=st.inbox.find(r=>r.packet.key.toLowerCase()===String(key).toLowerCase())
+    if(!row||row.decision)return null
+    if(!force&&row.advice)return null
+    return startBackgroundJob(db,{kind:'advise',targetKind:'thread',key:row.packet.key,version:row.version})
+  }
+  async function runClusterAndAdvisePipeline(db,seedKeys,{progress,signal}={}){
+    const keys=[...new Set((Array.isArray(seedKeys)?seedKeys:[]).map(k=>String(k||'').trim()).filter(Boolean))]
+    let clustered=0, standalone=0, pulled=0
+    const touchedGroups=new Set()
+    const touchedThreads=new Set()
+    for(const [idx,key] of keys.entries()){
+      signal?.throwIfAborted()
+      const nowState=db.list()
+      const inGroup=nowState.groups.find(g=>g.items.some(i=>i.key.toLowerCase()===key.toLowerCase()))
+      if(inGroup){
+        if(!touchedGroups.has(inGroup.id)){
+          touchedGroups.add(inGroup.id)
+          queueAutoAdviceForGroup(db,inGroup.id)
+        }
+        continue
+      }
+      const row=nowState.inbox.find(r=>r.packet.key.toLowerCase()===key.toLowerCase())
+      if(!row||row.decision||row.draft)continue
+      progress?.('Clustering case '+(idx+1)+'/'+keys.length+' (#'+row.packet.id+')…')
+      try{
+        const res=await db.expandSeed({key:row.packet.key,maxThreads:36,includeSearch:true,createGroup:true},{progress,signal})
+        if(res?.groupId){
+          clustered++
+          pulled+=Number(res.added||0)
+          if(!touchedGroups.has(res.groupId)){
+            touchedGroups.add(res.groupId)
+            queueAutoAdviceForGroup(db,res.groupId)
+          }
+        }else{
+          standalone++
+          if(!touchedThreads.has(row.packet.key)){
+            touchedThreads.add(row.packet.key)
+            queueAutoAdviceForThread(db,row.packet.key)
+          }
+        }
+      }catch(err){
+        if(signal?.aborted)throw err
+        standalone++
+        if(!touchedThreads.has(row.packet.key)){
+          touchedThreads.add(row.packet.key)
+          queueAutoAdviceForThread(db,row.packet.key)
+        }
+      }
+    }
+    return {clustered,standalone,pulled,groups:touchedGroups.size,threads:touchedThreads.size}
+  }
+
   function startBackgroundJob(db,input){
     const kind=String(input?.kind||'')
     const state=db.list()
@@ -463,7 +628,7 @@ export async function startPortalServer(opts={}){
         :(row?'#'+row.packet.id+' · '+clipTitle(row.packet.title,48):targetId)
       const href=targetKind==='group'?'#group/'+targetId:'#case/'+encodeURIComponent(targetId)
       return jobs.start(
-        {dedupeKey:'verify:'+repo+':'+targetKind+':'+targetId,repo,kind:'verify',title:'Verify against main · '+label,stage:'Checking default branch & PRs…',href,retryPayload},
+        {dedupeKey:'verify:'+repo+':'+targetKind+':'+targetId,repo,kind:'verify',title:'Verify against main · '+label,stage:'Checking default branch & PRs…',queuedStage:'Queued for verification…',pooled:true,href,retryPayload},
         async({progress,signal})=>{
           const res=await db.verifyAgainstMain({kind:targetKind,id:input?.id,key:input?.key},{chatBase,progress,signal})
           return {href:res.href||href,summary:res.summary||'Verified against main and updated closure plan.'}
@@ -480,7 +645,7 @@ export async function startPortalServer(opts={}){
         const g=state.groups.find(x=>x.id===input?.id)
         const href=g?'#group/'+g.id:'#home'
         return jobs.start(
-          {dedupeKey:'advise:'+repo+':group:'+(input?.id||''),repo,kind:'advise',title:'OpenClaw closure plan · '+(g?clipTitle(g.question):'case'),stage:'Assessing threads & open PRs…',href,retryPayload},
+          {dedupeKey:'advise:'+repo+':group:'+(input?.id||''),repo,kind:'advise',title:'OpenClaw closure plan · '+(g?clipTitle(g.question):'case'),stage:'Assessing threads & open PRs…',queuedStage:'Queued for OpenClaw advice…',pooled:true,href,retryPayload},
           async({progress,signal})=>{
             const adv=await db.adviseGroupCase({id:input?.id,verification:input?.verification},{progress,signal})
             return {href,summary:adv?.outcome?(adv.outcome+(adv.summary?' — '+adv.summary:'')):(adv?.summary||'Closure plan updated.')}
@@ -489,9 +654,11 @@ export async function startPortalServer(opts={}){
       }
       const href=input?.key?'#case/'+encodeURIComponent(input.key):'#home'
       return jobs.start(
-        {dedupeKey:'advise:'+repo+':thread:'+(input?.key||''),repo,kind:'advise',title:'OpenClaw advice · #'+(String(input?.key||'').split('#').pop()||'thread'),stage:'Checking thread & main branch…',href,retryPayload},
+        {dedupeKey:'advise:'+repo+':thread:'+(input?.key||''),repo,kind:'advise',title:'OpenClaw advice · #'+(String(input?.key||'').split('#').pop()||'thread'),stage:'Checking thread & main branch…',queuedStage:'Queued for OpenClaw advice…',pooled:true,href,retryPayload},
         async({progress,signal})=>{
-          const adv=await db.adviseSingleThread({key:input?.key,version:input?.version,verification:input?.verification},{progress,signal})
+          const curRow=db.list().inbox.find(r=>r.packet.key===input?.key)
+          const version=Number.isInteger(input?.version)?input.version:curRow?.version
+          const adv=await db.adviseSingleThread({key:input?.key,version,verification:input?.verification},{progress,signal})
           return {href,summary:adv?.action?(adv.action+(adv.summary?' — '+adv.summary:'')):(adv?.summary||'Advice updated.')}
         }
       )
@@ -499,14 +666,74 @@ export async function startPortalServer(opts={}){
 
     if(kind==='expand'){
       return jobs.start(
-        {dedupeKey:'expand:'+repo+':'+(input?.groupId||input?.key||input?.number||''),repo,kind:'expand',title:'Expand related threads',stage:'Scanning cross-references & PRs…',href:'#home',retryPayload},
+        {dedupeKey:'expand:'+repo+':'+(input?.groupId||input?.key||input?.number||''),repo,kind:'expand',title:'Expand related threads',stage:'Scanning cross-references & PRs…',queuedStage:'Queued for expansion…',pooled:true,href:'#home',retryPayload},
         async({progress,signal})=>{
           const res=await db.expandSeed(input,{progress,signal})
+          if(res?.groupId)queueAutoAdviceForGroup(db,res.groupId,{force:Boolean(res.added)})
+          else if(res?.seedKey)queueAutoAdviceForThread(db,res.seedKey)
           return {
-            href:res.groupId?'#group/'+res.groupId:'#home',
-            sourceKey:input?.key||'',
-            summary:res.added?'Pulled '+res.added+' related thread(s) ('+res.totalThreads+' total).':(res.message||'No additional related threads found.')
+            href:res.groupId?'#group/'+res.groupId:(res.seedKey?'#case/'+encodeURIComponent(res.seedKey):'#home'),
+            sourceKey:input?.key||res.seedKey||'',
+            summary:res.added?'Pulled '+res.added+' related thread(s) ('+res.totalThreads+' total) — generating advice…':(res.message||'No additional related threads found.')
           }
+        }
+      )
+    }
+
+    if(kind==='add-thread'){
+      const targetId=String(input?.groupId||input?.sourceKey||'')
+      const numLabel=input?.number?'#'+input.number:'thread'
+      return jobs.start(
+        {dedupeKey:'add-thread:'+repo+':'+targetId+':'+(input?.number||''),repo,kind:'add-thread',title:'Add '+numLabel+' to case & investigate',stage:'Fetching '+numLabel+' from GitHub…',queuedStage:'Queued to add '+numLabel+'…',pooled:true,href:input?.groupId?'#group/'+input.groupId:'#home',retryPayload},
+        async({progress,signal})=>{
+          const res=await db.addThreadToCase(input,{progress,signal})
+          return {
+            href:'#group/'+res.groupId,
+            sourceKey:input?.sourceKey||'',
+            summary:'Added '+res.addedType+' #'+res.addedNumber+' ('+res.scope+') and updated closure plan ('+res.totalThreads+' threads).'
+          }
+        }
+      )
+    }
+
+    if(kind==='intake'){
+      const seedKeys=Array.isArray(input?.keys)&&input.keys.length
+        ?input.keys
+        :state.inbox.filter(r=>!r.decision&&!r.draft).map(r=>r.packet.key)
+      return jobs.start(
+        {dedupeKey:'intake:'+repo,repo,kind:'intake',title:'Cluster & advise cases',stage:'Clustering '+seedKeys.length+' scanned thread(s)…',href:'#home',retryPayload},
+        async({progress,signal})=>{
+          const res=await runClusterAndAdvisePipeline(db,seedKeys,{progress,signal})
+          const parts=[]
+          if(res.clustered)parts.push(res.clustered+' clustered case'+(res.clustered===1?'':'s')+(res.pulled?' (+'+res.pulled+' related)':''))
+          if(res.standalone)parts.push(res.standalone+' standalone thread'+(res.standalone===1?'':'s'))
+          return {
+            href:'#home',
+            summary:parts.length?('Prepared '+parts.join(' · ')+' — OpenClaw advice queued.'):'Inbox cases are ready.'
+          }
+        }
+      )
+    }
+
+    if(kind==='load-next'){
+      const b=state.batch||{}
+      const targetRepo=input?.repo||b.repo||repo
+      const limit=Math.max(1,Math.min(10,Number(input?.limit)||b.limit||5))
+      const order=input?.order||b.order||'oldest'
+      const includePRs=input?.includePRs!==undefined?Boolean(input.includePRs):(b.includePRs!==false)
+      return jobs.start(
+        {dedupeKey:'load-next:'+targetRepo,repo:targetRepo,kind:'load-next',title:'Load next '+limit+' case'+(limit===1?'':'s'),stage:'Fetching next '+limit+' open threads from GitHub…',href:'#home',retryPayload},
+        async({progress,signal})=>{
+          if(!targetRepo)throw Error('Connect a repository first.')
+          const loaded=await db.load({repo:targetRepo,order,limit,includePRs,append:true})
+          const addedKeys=Array.isArray(loaded?.addedKeys)?loaded.addedKeys:[]
+          if(!addedKeys.length){
+            return {href:'#home',summary:'No more unread open threads found in '+targetRepo+'.'}
+          }
+          const res=await runClusterAndAdvisePipeline(db,addedKeys,{progress,signal})
+          const parts=['Loaded '+addedKeys.length+' new thread'+(addedKeys.length===1?'':'s')]
+          if(res.clustered)parts.push(res.clustered+' clustered case'+(res.clustered===1?'':'s')+(res.pulled?' (+'+res.pulled+' related)':''))
+          return {href:'#home',summary:parts.join(' · ')+' — OpenClaw advice running.'}
         }
       )
     }
@@ -517,6 +744,9 @@ export async function startPortalServer(opts={}){
         async({progress,signal})=>{
           const res=await db.refreshInbox({expand:input?.expand!==false},{progress,signal})
           const added=(res.expanded||[]).reduce((sum,x)=>sum+(x.added||0),0)
+          const nowState=db.list()
+          for(const g of nowState.groups)queueAutoAdviceForGroup(db,g.id)
+          for(const r of nowState.inbox)queueAutoAdviceForThread(db,r.packet.key)
           return {href:'#home',summary:'Refreshed '+res.refreshed+' thread(s)'+(added?' · pulled '+added+' related':'')+'.'}
         }
       )
@@ -524,7 +754,7 @@ export async function startPortalServer(opts={}){
 
     if(kind==='suggest'){
       return jobs.start(
-        {dedupeKey:'suggest:'+repo,repo,kind:'suggest',title:'Find related cases',stage:'Scanning ungrouped threads…',href:'#threads',retryPayload},
+        {dedupeKey:'suggest:'+repo,repo,kind:'suggest',title:'Cluster loaded threads',stage:'Scanning ungrouped threads…',href:'#threads',retryPayload},
         async({progress,signal})=>{
           const res=await db.suggestGroups({progress,signal})
           const n=(res.suggestions||[]).length
@@ -537,7 +767,7 @@ export async function startPortalServer(opts={}){
       const g=state.groups.find(x=>x.id===input?.id)
       const href=g?'#group/'+g.id:'#home'
       return jobs.start(
-        {dedupeKey:'evaluate:'+repo+':'+(input?.id||''),repo,kind:'evaluate',title:'Evaluate policy · '+clipTitle(input?.policy||g?.question||'case',48),stage:'Evaluating trade-offs & drafting replies…',href,retryPayload},
+        {dedupeKey:'evaluate:'+repo+':'+(input?.id||''),repo,kind:'evaluate',title:'Evaluate policy · '+clipTitle(input?.policy||g?.question||'case',48),stage:'Evaluating trade-offs & drafting replies…',queuedStage:'Queued for policy evaluation…',pooled:true,href,retryPayload},
         async({progress,signal})=>{
           const res=await db.evaluateCase({id:input?.id,version:input?.version,policy:input?.policy},{progress,signal})
           return {href,summary:'Policy evaluated and added to options.',selectChoice:Number.isInteger(res?.choice)?res.choice:undefined}
@@ -548,7 +778,7 @@ export async function startPortalServer(opts={}){
     if(kind==='prepare'){
       const keys=(input?.items||[]).map(i=>i.key).sort().join(',')
       return jobs.start(
-        {dedupeKey:'prepare:'+repo+':'+keys,repo,kind:'prepare',title:'Compare options · '+clipTitle(input?.focus||'selected threads',48),stage:'Comparing policy options & drafting replies…',href:'#home',retryPayload},
+        {dedupeKey:'prepare:'+repo+':'+keys,repo,kind:'prepare',title:'Compare options · '+clipTitle(input?.focus||'selected threads',48),stage:'Comparing policy options & drafting replies…',queuedStage:'Queued for comparison…',pooled:true,href:'#home',retryPayload},
         async({progress,signal})=>{
           const res=await db.prepareCase(input,{progress,signal})
           return {href:res?.id?'#group/'+res.id:'#home',summary:'Prepared options for '+(input?.items?.length||0)+' threads.'}
@@ -685,24 +915,31 @@ export async function startPortalServer(opts={}){
 
       if(req.method!=='POST'||!(await isAllowedOrigin(req.headers.origin))||req.headers['content-type']!=='application/json')return res.writeHead(403).end()
 
-      // Session sign-in / sign-out endpoints (validate portal auth token with constant-time comparison).
+      // Session sign-in / sign-out endpoints (validate master portal token OR single-use 2-minute unlock code).
       if(path==='/auth/session'){
+        if(isAuthRateLimited()){
+          return res.writeHead(429,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Too many failed sign-in attempts. Wait a minute and request a fresh unlock code in OpenClaw chat.'}))
+        }
         let authRaw=''
         req.setEncoding('utf8')
         for await(const chunk of req){authRaw+=chunk;if(authRaw.length>4096)return res.writeHead(413).end()}
         let parsedBody={}
         try{parsedBody=authRaw?JSON.parse(authRaw):{}}catch{return res.writeHead(400).end()}
-        const supplied=String(parsedBody?.token||extractBearer(req.headers.authorization)||'').trim()
-        if(!safeEqualText(supplied,authToken)){
-          return res.writeHead(401,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Invalid Clawback Portal token.'}))
+        const supplied=String(parsedBody?.token||parsedBody?.code||extractBearer(req.headers.authorization)||'').trim()
+        const validMaster=safeEqualText(supplied,authToken)
+        const validCode=!validMaster&&consumeUnlockCode({dir,code:supplied})
+        if(!validMaster&&!validCode){
+          recordAuthFailure()
+          return res.writeHead(401,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Invalid or expired unlock code / Portal token. Ask Clawback in chat for a fresh unlock code.'}))
         }
+        clearAuthFailures()
         const sid=randomBytes(24).toString('hex')
         const sig=signSession(sid)
         const csrf=deriveCsrf(sid)
         const isHttps=String(req.headers.origin||'').startsWith('https://')
         const cookie=SESSION_COOKIE_NAME+'='+sid+'.'+sig+'; HttpOnly; SameSite=Strict; Path=/'+(isHttps?'; Secure':'')
         res.setHeader('Set-Cookie',cookie)
-        return send({ok:true,authenticated:true,csrf})
+        return send({ok:true,authenticated:true,csrf,method:validCode?'unlock_code':'token'})
       }
       if(path==='/auth/logout'){
         const isHttps=String(req.headers.origin||'').startsWith('https://')
@@ -870,7 +1107,19 @@ export async function startPortalServer(opts={}){
       if(path==='/decision/link-pr')return send(await db.linkDecisionPr(input))
       if(path==='/decision/reopen')return send(await db.reopenAction(input))
       if(path==='/case/join')return send(db.joinCase(input))
-      if(path==='/scan')return send(await db.load(input))
+      if(path==='/case/add-thread')return send(await db.addThreadToCase(input))
+      if(path==='/scan'){
+        const scanned=await db.load(input)
+        if(!example&&!training&&input?.autoPrepare!==false){
+          const addedKeys=Array.isArray(scanned?.addedKeys)?scanned.addedKeys:[]
+          if(input?.number&&addedKeys.length){
+            queueAutoAdviceForThread(db,addedKeys[0])
+          }else if(addedKeys.length){
+            startBackgroundJob(db,{kind:'intake',keys:addedKeys})
+          }
+        }
+        return send(scanned)
+      }
       if(path==='/review')return send(await db.review(input))
       if(path==='/draft')return send(db.draft(input))
       if(path==='/decision')return send(await db.record(input))

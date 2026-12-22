@@ -49,7 +49,9 @@ export async function authenticateWithToken(token){
     body:JSON.stringify({token:String(token||'').trim()})
   })
   if(!res.ok){
-    const err=Error(res.status===401?'Invalid Portal token. Run `openclaw clawback token` to verify your local token.':'Could not authenticate with the Clawback Portal.')
+    let serverErr=''
+    try{const j=await res.json();if(typeof j?.error==='string')serverErr=j.error}catch{}
+    const err=Error(serverErr||(res.status===429?'Too many failed sign-in attempts. Wait a minute and request a fresh unlock code in OpenClaw chat.':res.status===401?'Invalid or expired unlock code / Portal token. Ask Clawback in chat for a fresh unlock code.':'Could not authenticate with the Clawback Portal.'))
     err.authRequired=true
     throw err
   }
@@ -68,11 +70,11 @@ export async function request(path,data){
   const res=await fetch(prefix+path,options)
   if(res.status===401){
     setCsrfToken('')
-    const err=Error('Sign in with your Clawback Portal token to access the Decision Desk.')
+    const err=Error('Sign in with an unlock code from Clawback chat (or your Portal token) to access the Decision Desk.')
     err.authRequired=true
     throw err
   }
-  if(res.status===403)throw Error('Access expired or blocked. Reopen Clawback from `openclaw clawback open` or OpenClaw → Portals.')
+  if(res.status===403)throw Error('Access expired or blocked. Reopen Clawback from OpenClaw → Portals.')
   if(!res.ok)throw Error(res.status===409?await res.text():'Desk unavailable. Check the preview server and reconnect.')
   if(!res.headers.get('Content-Type')?.includes('application/json'))throw Error('Waiting for the desk. Reopen Clawback from Portals.')
   return res.json()

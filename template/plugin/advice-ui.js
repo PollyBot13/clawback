@@ -2,7 +2,7 @@
 // single-thread (#case) and multi-thread (#group) screens (promotes Discuss in OpenClaw ↗
 // and Verify against main ↗ + re-evaluation with live test findings; zero PR-launch CTA in Inbox).
 import {adviseCaseControl,adviseSingle,expandSeedControl} from './brief.js'
-import {startBackgroundJob} from './jobs-ui.js'
+import {hasRunningJobFor,startBackgroundJob} from './jobs-ui.js'
 import {renderInlineModelSwitcher} from './model-picker.js'
 import {button,details,el,reviewChatButton,stamp,verifyChatButton} from './view.js'
 import {formatCloseReason} from './workflow.js'
@@ -285,14 +285,18 @@ export function renderUnifiedAdviceCard(parent,{
     return box
   }
 
+  const targetHref=chatTarget
+    ?(chatTarget.kind==='thread'?'#case/'+encodeURIComponent(chatTarget.key):'#group/'+chatTarget.id)
+    :''
+  const advisingNow=hasRunningJobFor({href:targetHref,kinds:['advise','intake','load-next','add-thread','expand']})
   const head=el(box,'div',null,'quiet-inset-head')
   el(head,'h2',kind==='group'?'OpenClaw closure plan':'OpenClaw advice')
-  el(box,'p',emptyText,'note')
+  el(box,'p',advisingNow?'OpenClaw is preparing advice in the background — this panel updates automatically when ready.':emptyText,'note')
   const act=el(box,'div',null,'advice-card-actions')
   if(kind==='group'){
-    adviseCaseControl(act,adviseInput,onAdviseReady,{label:'Get OpenClaw advice',cls:'btn-neutral'})
+    adviseCaseControl(act,adviseInput,onAdviseReady,{label:advisingNow?'Refresh advice':'Get OpenClaw advice',cls:'btn-neutral'})
   }else{
-    adviseSingle(act,adviseInput,onAdviseReady,{label:'Get OpenClaw advice',cls:'btn-neutral'})
+    adviseSingle(act,adviseInput,onAdviseReady,{label:advisingNow?'Refresh advice':'Get OpenClaw advice',cls:'btn-neutral'})
   }
   if(expandConfig){
     expandSeedControl(act,expandConfig.inputFn,expandConfig.onReady,{label:expandConfig.label||'Expand related threads',cls:'inline-action'})
@@ -303,7 +307,7 @@ export function renderUnifiedAdviceCard(parent,{
   }
   verifyDrawer=renderVerificationDrawer(box,{state,kind,adviseInput,onAdviseReady,verification,chatTarget,hasVerifySession})
   const foot=el(box,'div',null,'advice-card-foot')
-  el(foot,'span','Not assessed yet','note')
+  el(foot,'span',advisingNow?'Generating advice in background…':'Not assessed yet','note')
   renderInlineModelSwitcher(foot,state,{prefix:'Model: '})
   return box
 }

@@ -88,7 +88,7 @@ function paint(){
       }
       el(headLine,'span',fmtElapsed(j.durationMs),'job-elapsed')
       const subText=j.status==='running'?j.stage:j.status==='error'?j.error:j.summary
-      if(subText)el(mainCol,'div',subText,'job-item-sub')
+      if(subText)el(mainCol,'div',subText,'job-item-sub'+(j.status==='error'?' job-item-error-text':''))
       const actCol=el(item,'div',null,'job-item-actions')
       if(j.status==='running'){
         button(actCol,'Cancel',async()=>{
@@ -97,6 +97,13 @@ function paint(){
           paint()
         },'inline-action')
       }else{
+        if(j.status==='error'&&j.error&&navigator.clipboard?.writeText){
+          const copyBtn=button(actCol,'Copy error',async()=>{
+            await navigator.clipboard.writeText(j.error)
+            copyBtn.textContent='Copied'
+            setTimeout(()=>{if(copyBtn.isConnected)copyBtn.textContent='Copy error'},1600)
+          },'inline-action')
+        }
         if(j.status==='error'&&j.canRetry){
           button(actCol,'Retry',async()=>{
             const res=await request('/jobs/retry',{id:j.id})
@@ -147,7 +154,12 @@ function paint(){
   }else if(failed.length){
     const latest=failed[0]
     el(left,'strong','Failed · '+latest.title)
-    if(latest.error)el(left,'span',' — '+clipText(latest.error,105),'jobs-stage')
+    if(latest.error){
+      const errBtn=el(left,'button',' — '+clipText(latest.error,105),'inline-action jobs-stage jobs-error-expand')
+      errBtn.type='button'
+      errBtn.title='Show full error details'
+      errBtn.onclick=()=>{expanded=true;paint()}
+    }
     if(latest.canRetry){
       button(left,'Retry',async()=>{
         const res=await request('/jobs/retry',{id:latest.id})
@@ -217,6 +229,17 @@ export async function startBackgroundJob(payload){
 
 export function hasRunningJobs(){
   return knownRunning.size>0
+}
+
+export function hasRunningJobFor({href='',kinds=null}={}){
+  return lastJobs.some(j=>{
+    if(j.status!=='running')return false
+    if(Array.isArray(kinds)&&kinds.length&&!kinds.includes(j.kind))return false
+    if(href&&j.href&&j.href.toLowerCase()===href.toLowerCase())return true
+    if(Array.isArray(kinds)&&kinds.includes('intake')&&j.kind==='intake')return true
+    if(Array.isArray(kinds)&&kinds.includes('load-next')&&j.kind==='load-next')return true
+    return false
+  })
 }
 
 export function initJobsBar({onJobCompleted=null,onNavigateJob=null,autoRefresh=false}={}){

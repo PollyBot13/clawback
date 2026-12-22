@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process'
 import {orders,actions} from './queue.js'
-import {ensurePortalToken,probeReadiness,readPortalToken,resolveDefaultDataDir,startPortalServer} from './portal-server.js'
+import {ensurePortalToken,mintUnlockCode,probeReadiness,readPortalToken,resolveDefaultDataDir,startPortalServer} from './portal-server.js'
 import {createRepoManager} from './repos.js'
 
 const string={type:'string'}
@@ -17,10 +17,20 @@ function openBrowserUrl(url){
   }
 }
 
+async function checkPortalListening(port){
+  try{
+    const res=await fetch('http://127.0.0.1:'+port+'/health',{signal:AbortSignal.timeout(1500)})
+    return res.ok
+  }catch{
+    return false
+  }
+}
+
 async function fetchLiveReadiness(port,authToken=''){
+  if(!await checkPortalListening(port))return null
   try{
     const headers=authToken?{Authorization:'Bearer '+authToken}:undefined
-    const res=await fetch('http://127.0.0.1:'+port+'/readiness',{headers,signal:AbortSignal.timeout(2500)})
+    const res=await fetch('http://127.0.0.1:'+port+'/readiness',{headers,signal:AbortSignal.timeout(12000)})
     if(!res.ok)return null
     return await res.json()
   }catch{
@@ -136,8 +146,8 @@ export default {
           const dir=resolveDataDir()
           const token=readPortalToken(dir)||process.env.CLAWBACK_PORTAL_TOKEN||''
           const baseUrl='http://127.0.0.1:'+port+'/'
-          const live=await fetchLiveReadiness(port,token)
-          if(!live){
+          const listening=await checkPortalListening(port)
+          if(!listening){
             console.error('Clawback portal is not listening on '+baseUrl)
             console.error('Run `openclaw clawback start --open` or start the OpenClaw Gateway.')
             process.exitCode=1
@@ -145,7 +155,7 @@ export default {
           }
           const launchUrl=token?(baseUrl+'#token='+token):baseUrl
           const opened=openBrowserUrl(launchUrl)
-          console.log((opened?'Opened ':'Open ')+baseUrl+(token?' (authenticated session)':' (run `openclaw clawback token` to sign in)'))
+          console.log((opened?'Opened ':'Open ')+baseUrl+(token?' (authenticated session)':' (ask Clawback in chat for an unlock code or run `openclaw clawback token`)'))
         })
 
       cmd.command('token')
@@ -258,6 +268,22 @@ export default {
     tool('clawback_link_pr','Link or refresh a published/merged GitHub PR against a saved Clawback Follow-up decision (D-id) so Clawback immediately tracks merge status and unlocks closure suggestions. Pass repo (owner/repo) when targeting a specific connected repository.',
       {repo:string,decisionId:{type:'integer',minimum:1},prRef:string},['decisionId','prRef'],
       async(db,args)=>db.linkDecisionPr({id:args.decisionId,prRef:args.prRef}))
+    api.registerTool({
+      name:'clawback_unlock_code',
+      label:'clawback_unlock_code',
+      description:'Generate a single-use, 2-minute pairing code (XXXX-XXXX) so the user can sign into the Clawback Decision Desk Portal right from OpenClaw UI without opening a terminal or exposing the persistent portal token.',
+      parameters:{type:'object',properties:{},required:[],additionalProperties:false},
+      async execute(){
+        const minted=mintUnlockCode({dir:resolveDataDir()})
+        return {
+          content:[{type:'text',text:JSON.stringify({
+            ...minted,
+            howToUse:'Enter this single-use code on the Clawback Sign in screen within 2 minutes.'
+          })}],
+          details:{}
+        }
+      }
+    })
     function rpc(name,scope,fn){
       api.registerGatewayMethod(name,async({params,respond})=>{
         try{respond(true,await use(params?.repo,db=>fn(db,params)),undefined)}

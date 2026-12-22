@@ -1,7 +1,7 @@
 import {appendInlineMarkdown,renderUnifiedAdviceCard} from './advice-ui.js'
 import {draftCopy} from './brief.js'
 import {editor} from './editor.js'
-import {clearGroupEdit,counters,dashboard,evidence,followPicker,followQueue,joinControl,nextFollowUpHref,picker,savedCard,savedCase,savedPicker,selectGroupChoice,threadFollowRoute} from './dashboard.js'
+import {clearGroupEdit,counters,dashboard,evidence,followPicker,followQueue,joinControl,nextFollowUpHref,picker,renderAddThreadDrawer,savedCard,savedCase,savedPicker,selectGroupChoice,threadFollowRoute} from './dashboard.js'
 import {followUpCard,followUpCase,renderMulticolorProgress} from './followup.js'
 import {renderHelpPage} from './help.js'
 import {hasRunningJobs,initJobsBar,refreshJobs,startBackgroundJob} from './jobs-ui.js'
@@ -253,6 +253,7 @@ function settings(){
   const scanBtn=button(bar,'Scan threads',async()=>{
     const n=turn()
     await request('/scan',{repo:repo.value.trim(),order:order.value,limit:Number(size.value),includePRs:include.value==='mixed',startPage:1})
+    refreshJobs()
     if(n!==turn())return
     if(location.hash==='#home')await render()
     else location.hash='home'
@@ -565,7 +566,20 @@ function inbox(index=false){
     el(panel,'p',r.execution?.latestReply?'@'+r.execution.latestReply.author+' replied on GitHub.':r.task.type==='review'?'You chose to review a patch. There is no verdict yet.':describe(r.decision,r))
     link(panel,r.task.pr?r.task.label:'Continue #'+r.packet.id,taskRoute(r),'primary')
     link(panel,'All follow-ups →','#follow','plain')
-  }else if(!groups.length&&!groupHistory.length)el(main,'p','No open threads in this scan. Use + Add issue or PR above or Settings for another scan.')
+  }else if(!groups.length&&!groupHistory.length)el(main,'p','No open threads in this scan. Use Load next cases or + Add issue or PR above.')
+  if(!state.example&&total&&batch?.repo){
+    const moreSize=Math.max(1,Math.min(10,Number(batch.limit)||5))
+    const foot=el(main,'div',null,'inbox-load-more')
+    button(foot,'Load next '+count(moreSize,'case'),async()=>{
+      await startBackgroundJob({
+        kind:'load-next',
+        repo:batch.repo,
+        order:batch.order||'oldest',
+        limit:moreSize,
+        includePRs:batch.includePRs!==false
+      })
+    },'btn-neutral')
+  }
   if(!state.example&&!total)link(main,'Scan more threads →','#settings','plain')
 }
 function follow(){
@@ -705,6 +719,12 @@ function issue(row){
     link(left,describe(last.decision,last)+' ↗',decisionRoute(last))
   }
   brief(left,row)
+  if(!d&&!state.example){
+    const addHost=el(left,'div',null,'case-add-thread-host')
+    const linkBar=el(left,'div',null,'story-links')
+    const addBtn=button(linkBar,'+ Add thread to case',()=>{},'inline-action')
+    renderAddThreadDrawer(addHost,state,{sourceRow:row,toggleBtn:addBtn})
+  }
   const candidates=p.type==='PR'?[]:leads(p)
   const lead=recommendedLead(row)
   if(p.type==='PR'){
@@ -1244,16 +1264,17 @@ function renderPortalSignIn(errorMsg=''){
   const card=el(main,'section',null,'panel narrow auth-panel')
   el(card,'h1','Sign in to Clawback')
   const intro=el(card,'p',null,'note')
-  appendInlineMarkdown(intro,'Enter your local Clawback Portal token to start an authenticated session, or launch automatically with `openclaw clawback open`.')
-  const tokInput=field(card,'Portal token','',null)
+  appendInlineMarkdown(intro,'Ask **Clawback** in OpenClaw chat for a single-use unlock code (valid 2 minutes), or paste your local Portal token.')
+  const tokInput=field(card,'Unlock code or Portal token','',null)
   tokInput.type='password'
   tokInput.autocomplete='off'
-  tokInput.placeholder='Paste token from openclaw clawback token'
+  tokInput.spellcheck=false
+  tokInput.placeholder='XXXX-XXXX unlock code (from Clawback chat) or Portal token'
   const msg=el(card,'p',errorMsg,'guard')
   if(!errorMsg)msg.hidden=true
   const submit=async()=>{
     const val=tokInput.value.trim()
-    if(!val){msg.hidden=false;msg.textContent='Paste your Portal token first.';return}
+    if(!val){msg.hidden=false;msg.textContent='Enter your unlock code or Portal token first.';return}
     msg.hidden=true
     try{
       await authenticateWithToken(val)
@@ -1263,14 +1284,19 @@ function renderPortalSignIn(errorMsg=''){
       await render(true)
     }catch(err){
       msg.hidden=false
-      msg.textContent=err.message||'Invalid Portal token.'
+      msg.textContent=err.message||'Invalid or expired unlock code.'
     }
   }
   const acts=el(card,'div',null,'action-buttons auth-actions')
   button(acts,'Unlock Decision Desk',submit,'primary')
+  const showBtn=button(acts,'Show',()=>{
+    const reveal=tokInput.type==='password'
+    tokInput.type=reveal?'text':'password'
+    showBtn.textContent=reveal?'Hide':'Show'
+  },'inline-action')
   tokInput.onkeydown=ev=>{if(ev.key==='Enter'){ev.preventDefault();submit()}}
   const tip=el(card,'p',null,'note auth-tip')
-  appendInlineMarkdown(tip,'Tip: `openclaw clawback open` launches your browser already signed in (the `#token=` fragment is cleared immediately).')
+  appendInlineMarkdown(tip,'No terminal needed — say *"give me an unlock code"* to your **Clawback** agent in OpenClaw chat.')
 }
 
 async function ensureAuthenticated(){
@@ -1419,15 +1445,20 @@ initJobsBar({
     if(document.querySelector('.inbox-drawer:not([hidden]) .cluster-card'))return
     const focused=document.activeElement?.tagName
     if(focused==='TEXTAREA'||focused==='INPUT')return
-    if(job.kind==='expand'&&job.href&&job.href.startsWith('#group/')){
+    if((job.kind==='expand'||job.kind==='add-thread')&&job.href&&job.href.startsWith('#group/')){
       const curHash=location.hash||'#home'
       const onSeedCase=job.sourceKey&&curHash.toLowerCase()==='#case/'+encodeURIComponent(job.sourceKey).toLowerCase()
+      const onTargetGroup=curHash.toLowerCase()===job.href.toLowerCase()
       const onInbox=curHash==='#home'||curHash==='#threads'||curHash===''
-      if(onSeedCase||onInbox){
-        notice.textContent=job.summary||'Opened expanded shared case.'
-        location.hash=job.href
+      if(onSeedCase||onTargetGroup||(job.kind==='expand'&&onInbox)){
+        notice.textContent=job.summary||'Opened updated shared case.'
+        if(onTargetGroup)render(true)
+        else location.hash=job.href
         return
       }
+    }
+    if(job.kind==='intake'||job.kind==='load-next'){
+      refreshJobs()
     }
     render(true)
   },

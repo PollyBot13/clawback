@@ -56,13 +56,20 @@ async function buildPacket(repo,item,get,lookup){
 }
 
 // Decide which items need evidence before spending requests on comments.
-export async function scan({repo,order='oldest',limit=2,includePRs=false,number,startPage=1},get=github,lookup=()=>null){
+export async function scan({repo,order='oldest',limit=2,includePRs=false,number,startPage=1,excludeKeys=null},get=github,lookup=()=>null){
   if(typeof repo!=='string'||!/^[-\w]+\/[\w][\w.-]*$/.test(repo)||!Object.hasOwn(orders,order)||!Number.isInteger(limit)||limit<1||limit>10)throw Error('Use owner/repo and 1–10 issues.')
   const [sort,direction]=orders[order].split(':')
   const seen=new Set(), packets=[]
+  const excluded=new Set(
+    excludeKeys
+      ?[...excludeKeys].map(k=>String(k||'').trim().toLowerCase()).filter(Boolean)
+      :[]
+  )
+  const repoLower=repo.toLowerCase()
+  const maxPages=excluded.size?25:10
   if(!Number.isSafeInteger(startPage)||startPage<1)throw Error('Choose a valid search page.')
   if(number!==undefined&&(!Number.isSafeInteger(number)||number<1))throw Error('Enter a positive thread number.')
-  for(let page=startPage; page<startPage+10;page++){
+  for(let page=startPage; page<startPage+maxPages;page++){
     const query='repo:'+repo+' is:open'+(includePRs===true?'':' is:issue')
     const result=number?{items:[await get('repos/'+repo+'/issues/'+number)],total_count:1}:
       await get('search/issues?'+new URLSearchParams({q:query,sort,order:direction,per_page:limit,page}))
@@ -72,12 +79,16 @@ export async function scan({repo,order='oldest',limit=2,includePRs=false,number,
       if(number&&(item.state!=='open'||item.number!==number))throw Error('Choose an open issue or PR in this repository.')
       if((!number&&pr&&includePRs!==true)||item.state!=='open'||seen.has(item.number))continue
       seen.add(item.number)
+      if(!number&&excluded.has(repoLower+'#'+item.number))continue
       const built=await buildPacket(repo,item,get,lookup)
       if(!built.reused||!built.decided)packets.push(built.packet)
       if(packets.length===limit)return packets
     }
     if(result.items.length<limit||page*limit>=result.total_count)break
-    if(page===startPage+9)throw Error('Search window exhausted. Continue from page '+(page+1)+' or look up a thread by number.')
+    if(page===startPage+maxPages-1){
+      if(packets.length)return packets
+      throw Error('Search window exhausted. Continue from page '+(page+1)+' or look up a thread by number.')
+    }
   }
   return packets
 }

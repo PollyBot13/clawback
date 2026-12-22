@@ -1,8 +1,9 @@
 import {prCueFor,renderUnifiedAdviceCard} from './advice-ui.js'
 import {button,caseRoute,count,decisionRoute,details,el,field,heading,identity,link,main,notice,prSession,renderThreadBadge,request,reviewChatButton,stamp,threadLabel,turn} from './view.js'
 import {actionLabel,asksForChange,conflicts,maintainerActions,needsReply,nextStep,patchRequest,suggestion,summary} from './impact.js'
-import {briefSummary,briefView,draftCopy,draftSplitSingle,evaluateLocal,expandSeedControl,leaveBrief,policyAdvice,policyEditor,redraft,refreshInboxControl,runCompareControl,runSuggestControl} from './brief.js'
+import {briefSummary,briefView,draftCopy,draftSplitSingle,evaluateLocal,expandSeedControl,leaveBrief,policyAdvice,policyEditor,redraft,refreshInboxControl} from './brief.js'
 import {executionBadge,followRoute} from './followup.js'
+import {refreshJobs,startBackgroundJob} from './jobs-ui.js'
 import {CANONICAL_CLOSE_REASONS,closeReasonNeedsRef,closeReasonToGithubState,closureReplyFor,formatCloseReason,normalizeCloseRef} from './workflow.js'
 
 const edits=new Map()
@@ -253,104 +254,99 @@ function parseThreadRef(raw,defaultRepo,privateRepo){
   }
   throw Error('Use a thread number (like #12) or a GitHub issue/PR URL.')
 }
+export function renderAddThreadDrawer(host,s,{group=null,sourceRow=null,toggleBtn=null}={}){
+  const repo=group?group.repo:sourceRow?.packet?.repo||s.batch?.repo||s.privateRepo||''
+  if(!repo||s.example||group?.practice)return null
+  const drawer=el(host,'section',null,'add-thread-drawer')
+  drawer.hidden=true
+  el(drawer,'h3','Add a thread to this case')
+  el(drawer,'p','Drop an issue or PR number (or GitHub URL) from '+repo+'. Clawback will fetch it, determine how it relates, attach it to this case, and refresh the OpenClaw closure plan.','note')
+  const row=el(drawer,'div',null,'add-thread-row')
+  const input=el(row,'input')
+  input.placeholder='#123 or https://github.com/'+repo+'/issues/123'
+  input.setAttribute('aria-label','Issue or PR number or GitHub URL to add to this case')
+  const submit=async rawOverride=>{
+    const val=typeof rawOverride==='string'?rawOverride:input.value
+    const {repo:parsedRepo,number}=parseThreadRef(val,repo,s.privateRepo)
+    if(parsedRepo.toLowerCase()!==repo.toLowerCase()){
+      throw Error('Threads in a case must belong to '+repo+'.')
+    }
+    drawer.hidden=true
+    toggleBtn?.setAttribute('aria-expanded','false')
+    input.value=''
+    await startBackgroundJob({
+      kind:'add-thread',
+      ...(group?{groupId:group.id}:{sourceKey:sourceRow.packet.key}),
+      repo:parsedRepo,
+      number
+    })
+  }
+  button(row,'Add & investigate',()=>submit(),'primary')
+  input.onkeydown=ev=>{
+    if(ev.key==='Enter'){
+      ev.preventDefault()
+      submit().catch(err=>{notice.textContent=err.message})
+    }
+  }
+  const existingKeys=new Set(
+    group
+      ?group.items.map(i=>i.key.toLowerCase())
+      :[sourceRow?.packet?.key?.toLowerCase()].filter(Boolean)
+  )
+  const quickPicks=(s.inbox||[])
+    .filter(r=>!r.decision&&!r.draft&&r.packet.repo.toLowerCase()===repo.toLowerCase()&&!existingKeys.has(r.packet.key.toLowerCase()))
+    .slice(0,6)
+  if(quickPicks.length){
+    const pickWrap=el(drawer,'div',null,'quick-pick-wrap')
+    el(pickWrap,'span','Or add from Inbox:','note')
+    const chips=el(pickWrap,'div',null,'quick-pick-chips')
+    for(const r of quickPicks){
+      const lbl=(r.packet.type==='PR'?'PR #':'#')+r.packet.id+' · '+r.packet.title.slice(0,44)+(r.packet.title.length>44?'…':'')
+      button(chips,lbl,()=>submit('#'+r.packet.id),'inline-action')
+    }
+  }
+  if(toggleBtn){
+    toggleBtn.setAttribute('aria-expanded','false')
+    toggleBtn.onclick=()=>{
+      drawer.hidden=!drawer.hidden
+      toggleBtn.setAttribute('aria-expanded',String(!drawer.hidden))
+      if(!drawer.hidden)input.focus()
+    }
+  }
+  return drawer
+}
 export function joinControl(s){
   if(s.example)return
   const available=[...s.inbox,...s.earlier].filter(r=>!r.draft).map(r=>({...r.packet,...identity(r),type:r.packet.type||'Issue'}))
-  const groups=s.groups.filter(g=>!g.brief)
-  const occupied=new Set(s.groups.flatMap(g=>g.items.map(i=>i.key)))
-  const open=available.filter(i=>!occupied.has(i.key))
+  const batchSize=Math.max(1,Math.min(10,Number(s.batch?.limit)||5))
 
   const toolbar=el(main,'div',null,'inbox-toolbar')
-  const suggestDrawer=el(main,'section',null,'inbox-drawer')
-  suggestDrawer.hidden=true
-  const groupDrawer=el(main,'section',null,'inbox-drawer join')
-  groupDrawer.hidden=true
   const addDrawer=el(main,'section',null,'inbox-drawer')
   addDrawer.hidden=true
 
-  const closeAll=except=>{
-    for(const d of [suggestDrawer,groupDrawer,addDrawer]){
-      if(d!==except)d.hidden=true
-    }
+  // 1. Load next X cases — fetches next unread batch, automatically clusters related threads, and kicks off advice.
+  if(s.batch?.repo){
+    button(toolbar,'Load next '+count(batchSize,'case'),async()=>{
+      await startBackgroundJob({
+        kind:'load-next',
+        repo:s.batch.repo,
+        order:s.batch.order||'oldest',
+        limit:batchSize,
+        includePRs:s.batch.includePRs!==false
+      })
+    },'btn-neutral')
   }
 
-  // 1. Find related cases (AI clustering) — quiet single button, opens inline results drawer on demand.
-  if(open.length>=2){
-    const out=el(suggestDrawer,'div',null,'cluster-results')
-    const {wrap,go}=runSuggestControl(toolbar,out)
-    wrap.classList.add('inline-run')
-    const origClick=go.onclick
-    go.onclick=async()=>{
-      closeAll(suggestDrawer)
-      suggestDrawer.hidden=false
-      out.replaceChildren()
-      el(out,'p','Scanning '+open.length+' ungrouped threads for shared policy questions…','note')
-      await origClick()
-    }
-  }
-
-  // 2. Group manually (unifies manual grouping & OpenClaw policy comparison in ONE drawer).
-  if(available.length>=2||groups.length){
-    const toggleGroup=button(toolbar,'Group manually',()=>{
-      const show=groupDrawer.hidden
-      closeAll(show?groupDrawer:null)
-      groupDrawer.hidden=!show
-      toggleGroup.setAttribute('aria-pressed',String(show))
-    })
-    el(groupDrawer,'h2','Group threads around one decision')
-    el(groupDrawer,'p','Pick threads whose handling depends on the same policy answer, then open a case or compare options with OpenClaw.','note')
-    const target=field(groupDrawer,'Decision case','new',{new:'New case',...Object.fromEntries(groups.map(g=>[g.id,g.question]))})
-    target.hidden=target.labels[0].hidden=!groups.length
-    const question=field(groupDrawer,'Shared question','',null,'textarea')
-    const answer=field(groupDrawer,'Proposed answer (optional for OpenClaw compare)','',null,'textarea')
-    question.rows=answer.rows=2
-    target.onchange=()=>{
-      const active=s.groups.find(g=>g.id===target.value)
-      question.disabled=answer.disabled=!!active
-      question.value=active?.question||''
-      answer.value=active?.answer||''
-    }
-    const inputs=available.map(item=>({key:item.key,version:item.version,scope:'skip',reason:''}))
-    const status=el(groupDrawer,'p',null,'note')
-    function update(){status.textContent=inputs.filter(i=>i.scope!=='skip').length+' selected across '+available.length+' available threads'}
-    update()
-    browse(groupDrawer,available,'candidates',(list,p,n)=>{
-      const data=inputs[n]
-      const box=el(list,'section')
-      link(box,thread(p)+' · '+p.title,p.url)
-      el(box,'p',p.body,'note')
-      const scope=field(box,'Scope for #'+p.id,data.scope,{skip:'Outside this case',member:'Depends on the answer',partial:'Only partly covered',exception:'Separate need'})
-      const why=field(box,'Explain the scope of #'+p.id,data.reason,null,'textarea')
-      why.rows=2
-      why.disabled=data.scope==='skip'
-      scope.onchange=()=>{data.scope=scope.value;why.disabled=data.scope==='skip';update()}
-      why.oninput=()=>{data.reason=why.value}
-    },{Selected:n=>inputs[n].scope!=='skip'})
-    const bar=el(groupDrawer,'div',null,'action-buttons')
-    button(bar,'Preview shared case',async()=>{
-      const items=inputs.filter(i=>i.scope!=='skip')
-      const n=turn()
-      const group=target.value==='new'?undefined:target.value
-      const result=await request('/case/join',{maintainer:true,items,group,question:question.value,answer:answer.value})
-      if(n===turn())location.hash=groupRoute(result)
-    },'primary')
-    runCompareControl(bar,()=>{
-      const chosen=inputs.filter(i=>i.scope!=='skip')
-      if(chosen.length<2)throw Error('Select at least two threads to compare.')
-      return {focus:question.value,items:chosen.map(({key,version})=>({key,version}))}
-    },'Compare options with OpenClaw')
-  }
-
-  // 3. + Add issue or PR — load a specific GitHub thread by # or URL right from Inbox,
+  // 2. + Add issue or PR — load a specific GitHub thread by # or URL right from Inbox,
   // with optional one-click seed-and-expand to pull in all related open issues & PRs.
   const toggleAdd=button(toolbar,'+ Add issue or PR',()=>{
     const show=addDrawer.hidden
-    closeAll(show?addDrawer:null)
     addDrawer.hidden=!show
     toggleAdd.setAttribute('aria-pressed',String(show))
     if(show)refInput.focus()
   })
-  // 4. Refresh & expand — refresh loaded open cases and expand unexpanded seeds.
+
+  // 3. Refresh & expand — refresh loaded open cases and expand unexpanded seeds.
   if(available.length||s.groups.length){
     const {wrap}=refreshInboxControl(toolbar,()=>({expand:true}),res=>{
       const expandedCount=(res.expanded||[]).filter(x=>x.added>0).length
@@ -360,8 +356,9 @@ export function joinControl(s){
     },{label:'Refresh & expand'})
     wrap.classList.add('inline-run')
   }
+
   el(addDrawer,'h2','Add an issue or PR')
-  el(addDrawer,'p','Enter a thread number'+(s.privateRepo?' in '+s.privateRepo:'')+' or paste a GitHub issue/PR URL. Use Load & expand to pull in all open linked PRs, cross-references, and related issues into one complete case.','note')
+  el(addDrawer,'p','Enter a thread number'+(s.privateRepo?' in '+s.privateRepo:'')+' or paste a GitHub issue/PR URL. Use Load & expand to pull in all open linked PRs, cross-references, and related issues into one complete case with automatic OpenClaw advice.','note')
   const addRow=el(addDrawer,'div',null,'add-thread-row')
   const refInput=el(addRow,'input')
   refInput.placeholder=s.privateRepo?'#12 or https://github.com/'+s.privateRepo+'/issues/12':'#12 or https://github.com/owner/repo/pull/12'
@@ -369,7 +366,8 @@ export function joinControl(s){
   button(addRow,'Load thread',async()=>{
     const {repo,number}=parseThreadRef(refInput.value,s.batch?.repo,s.privateRepo)
     const n=turn()
-    await request('/scan',{repo,number,order:s.batch?.order||'oldest',limit:s.batch?.limit||10})
+    await request('/scan',{repo,number,order:s.batch?.order||'oldest',limit:s.batch?.limit||5})
+    refreshJobs()
     if(n===turn())location.hash='#case/'+encodeURIComponent(repo.toLowerCase()+'#'+number)
   })
   const expandHost=el(addDrawer,'div',null,'add-expand-row')
@@ -516,9 +514,12 @@ function story(left,g,s){
   evidence(left,g)
   if(g.brief)briefView(details(left,'Evidence & limits'),g)
   const splitHost=el(left,'div',null,'group-split-host')
+  const addThreadHost=el(left,'div',null,'case-add-thread-host')
   const links=el(left,'div',null,'story-links')
   let splitToggle=null
+  let addThreadToggle=null
   if(!g.example&&!g.practice){
+    addThreadToggle=button(links,'+ Add thread to case',()=>{},'inline-action')
     splitToggle=button(links,'Split scope',()=>{},'inline-action')
     const {wrap}=expandSeedControl(links,()=>({groupId:g.id,includeSearch:true,createGroup:true}),res=>{
       if(res.added>0&&res.groupId){
@@ -536,6 +537,7 @@ function story(left,g,s){
   if(g.brief)leaveBrief(links,g)
   if(!links.children.length)links.remove()
   if(!g.example&&!g.practice){
+    renderAddThreadDrawer(addThreadHost,s,{group:g,toggleBtn:addThreadToggle})
     renderGroupSplits(splitHost,s,{kind:'group',id:g.id,group:g,toggleBtn:splitToggle})
   }
   return {openSplit:()=>splitToggle?.click()}

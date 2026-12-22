@@ -1,7 +1,7 @@
 import {caseBook,membership} from './cases.js'
 import {defaultModel,defaultReviewAgent,defaultVerifyAgent,discoverModels as discoverOpenClawModels,normalizeModelRef,resolveDefaultReviewAgent,runVerifyTurn,seedReviewSession} from './consult.js'
 import {buildCustomThemeCss,importTweakcnTheme} from './custom-theme.js'
-import {adviseCase,adviseThread,draftGroupSplit,draftSplit,draftThread as draftSingleThread,filterExpandedCluster,fingerprint} from './deliberation.js'
+import {adviseCase,adviseThread,classifyThreadForCase,draftGroupSplit,draftSplit,draftThread as draftSingleThread,filterExpandedCluster,fingerprint} from './deliberation.js'
 import {executeGroupSplitScope,executeSingleThread,executeSplitScope,markSingleThread,reopenSingleThread,replySingleThread,syncFollowUpReplies} from './execute.js'
 import {collectOpenShellTelemetry,createVerificationExecutionId,OPENSHELL_VERIFY_PRESET,prepareOpenShellVerification} from './openshell.js'
 
@@ -419,7 +419,19 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     if(privateRepo&&String(req.repo||'').toLowerCase()!==privateRepo.toLowerCase())throw Error('This desk is limited to '+privateRepo+'.')
     if(example)throw Error('Use the public desk to scan.')
     const scanOpts=privateRepo?{...req,repo:privateRepo}:req
-    const packets=await scan(scanOpts,get,read)
+    const append=Boolean(scanOpts.append)&&!scanOpts.number
+    let excludeKeys=scanOpts.excludeKeys||null
+    if(append){
+      const repoPrefix=String(scanOpts.repo||'').toLowerCase()+'#'
+      const known=new Set(
+        Array.isArray(excludeKeys)?excludeKeys:excludeKeys?[...excludeKeys]:[]
+      )
+      for(const {key} of store.allCaseEntries()){
+        if(key.toLowerCase().startsWith(repoPrefix))known.add(key.toLowerCase())
+      }
+      excludeKeys=known
+    }
+    const packets=await scan({...scanOpts,excludeKeys},get,read)
     store.transaction(()=>{
       for(const p of packets){
         const prev=read(p.key)
@@ -437,17 +449,24 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
         const data={packet:p,version:(prev?.version||0)+1,prior:prev?[...prev.prior,snapshot(prev)]:[]}
         store.upsertCase(p.key,data.version,data)
       }
-      const batch={repo:scanOpts.repo,order:scanOpts.order||'oldest',limit:scanOpts.limit??2,startPage:scanOpts.startPage??1,
+      const previous=store.latestBatch()
+      const repoPrefix=String(scanOpts.repo||'').toLowerCase()+'#'
+      const batch={repo:scanOpts.repo,order:scanOpts.order||previous?.order||'oldest',limit:scanOpts.limit??previous?.limit??5,startPage:scanOpts.startPage??1,
         includePRs:scanOpts.includePRs===true||!!scanOpts.number,at:now(),keys:packets.map(p=>p.key)}
       if(scanOpts.number){
         if(!packets.length)throw Error('Already decided. Check Decisions for #'+scanOpts.number+'.')
-        const previous=store.latestBatch()
-        const key=scanOpts.repo.toLowerCase()+'#'+scanOpts.number
-        batch.keys=[key,...(previous?.keys||[]).filter(k=>k.startsWith(scanOpts.repo.toLowerCase()+'#')&&k!==key)]
+        const key=repoPrefix+scanOpts.number
+        batch.keys=[key,...(previous?.keys||[]).filter(k=>k.toLowerCase().startsWith(repoPrefix)&&k.toLowerCase()!==key)]
+      }else if(append){
+        const newSet=new Set(packets.map(p=>p.key.toLowerCase()))
+        batch.keys=[
+          ...packets.map(p=>p.key),
+          ...(previous?.keys||[]).filter(k=>k.toLowerCase().startsWith(repoPrefix)&&!newSet.has(k.toLowerCase()))
+        ]
       }
       store.insertBatch(batch)
     })
-    return list()
+    return {...list(),addedKeys:packets.map(p=>p.key)}
   }
 
   // Existing local register entries can be incomplete. Never infer a PR verdict
@@ -1106,6 +1125,150 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       summary:filtered.summary,
       totalThreads:group?.items?.length||(packets.length+1),
       stats:aggStats
+    }
+  }
+  // Maintainer-initiated thread attachment: drop any #number/URL into an existing case (or standalone
+  // thread), let Clawback fetch it from GitHub, classify its scope/rationale, attach it, and refresh advice.
+  async function addThreadToCase(input,options={}){
+    if(example)throw Error('Adding threads to a case is available on live or dry-run repositories.')
+    const progress=options.progress||(()=>{})
+    const get=options.reader||activeReader
+    const stateBefore=list()
+    let targetGroup=null
+    let seedRow=null
+    if(input?.groupId){
+      targetGroup=stateBefore.groups.find(g=>g.id===input.groupId)
+      if(!targetGroup)throw Error('Shared case not found.')
+      if(targetGroup.brief&&targetGroup.draft)throw Error('Finish or discard the saved draft before adding a thread to this case.')
+    }else if(input?.sourceKey){
+      seedRow=read(input.sourceKey)
+      if(!seedRow)throw Error('Source thread not found.')
+      if(seedRow.decision)throw Error('Already decided. Open an active case or thread to add threads.')
+    }else{
+      throw Error('Specify groupId or sourceKey to add a thread to a case.')
+    }
+
+    const baseRepo=targetGroup?targetGroup.repo:seedRow.packet.repo
+    const targetRepo=input?.repo?normalizeRepoRef(input.repo):baseRepo
+    if(targetRepo.toLowerCase()!==baseRepo.toLowerCase()){
+      throw Error('Threads in a case must belong to the same repository ('+baseRepo+').')
+    }
+    if(privateRepo&&targetRepo.toLowerCase()!==privateRepo.toLowerCase()){
+      throw Error('This desk is limited to '+privateRepo+'.')
+    }
+    const num=Number(input?.number)
+    if(!Number.isSafeInteger(num)||num<1)throw Error('Enter a valid GitHub issue or PR number.')
+    const addedKey=targetRepo.toLowerCase()+'#'+num
+    if(targetGroup&&targetGroup.items.some(i=>i.key.toLowerCase()===addedKey)){
+      throw Error('#'+num+' is already in this case.')
+    }
+    if(seedRow&&seedRow.packet.key.toLowerCase()===addedKey){
+      throw Error('#'+num+' is already this thread. Enter a different issue or PR number.')
+    }
+    const otherGroup=stateBefore.groups.find(g=>(!targetGroup||g.id!==targetGroup.id)&&g.items.some(i=>i.key.toLowerCase()===addedKey))
+    if(otherGroup){
+      throw Error('#'+num+' is already in another open case (“'+clipLabel(otherGroup.question,54)+'”).')
+    }
+
+    progress('Loading #'+num+' from '+targetRepo)
+    await load({repo:targetRepo,number:num},get)
+    const addedRow=read(addedKey)
+    if(!addedRow)throw Error('Could not load #'+num+' from '+targetRepo+'.')
+    if(addedRow.decision)throw Error('#'+num+' is already decided. Check Decisions first.')
+    if(addedRow.draft)throw Error('#'+num+' has an unsaved draft. Discard or finish it before adding to a case.')
+
+    let prFiles=[]
+    if(addedRow.packet.type==='PR'){
+      progress('Reading changed files for PR #'+num)
+      try{
+        const rawFiles=await get('repos/'+targetRepo+'/pulls/'+num+'/files?per_page=100')
+        if(Array.isArray(rawFiles))prFiles=rawFiles.slice(0,12).map(f=>f.filename+' (+'+f.additions+'/-'+f.deletions+')')
+      }catch{}
+    }
+
+    const existingItems=targetGroup
+      ?targetGroup.items
+      :[{
+        id:seedRow.packet.id,
+        key:seedRow.packet.key,
+        type:seedRow.packet.type||'Issue',
+        title:seedRow.packet.title,
+        author:seedRow.packet.author,
+        body:seedRow.packet.body||'',
+        why:''
+      }]
+    const prior=stateBefore.groupHistory.filter(e=>e.group.repo.toLowerCase()===targetRepo.toLowerCase()).slice(0,2)
+      .map(e=>({id:e.id,question:e.group.question,answer:e.plan.answer||e.group.plans[e.plan.choice].label}))
+
+    const model=await resolveActiveModel(options.model,{useMock:Boolean(options.run),signal:options.signal})
+    const classified=await classifyThreadForCase({
+      repo:targetRepo,
+      question:targetGroup?.question||'',
+      answer:targetGroup?.answer||'',
+      existingItems,
+      addedThread:addedRow.packet,
+      prFiles,
+      prior
+    },{run:options.run,model,signal:options.signal,progress,cache:draftCache})
+
+    const effectiveScope=groupRestrictions(addedRow.packet,targetGroup?.question||classified.question||'').length
+      ?'exception'
+      :classified.scope
+    const addedJoin={key:addedRow.packet.key,version:addedRow.version,scope:effectiveScope,reason:classified.reason}
+
+    let group=null
+    if(targetGroup){
+      let baseGroupId=targetGroup.id
+      if(targetGroup.brief){
+        const aside=setAside({id:targetGroup.id,version:targetGroup.version})
+        baseGroupId=aside.baseId||null
+      }
+      if(baseGroupId){
+        group=joinCase({maintainer:true,group:baseGroupId,items:[addedJoin]})
+      }else{
+        const existingJoin=targetGroup.items.map(i=>{
+          const r=read(i.key)
+          return r&&!r.decision&&!r.draft?{key:i.key,version:r.version,scope:i.exclusion?'exception':'member',reason:i.why||('Part of '+targetGroup.question)}:null
+        }).filter(Boolean)
+        group=joinCase({maintainer:true,question:targetGroup.question,answer:targetGroup.answer,items:[...existingJoin,addedJoin]})
+      }
+    }else{
+      const freshSeed=read(seedRow.packet.key)
+      const q=classified.question||('How should we handle #'+freshSeed.packet.id+' and #'+num+'?')
+      const a=classified.answer||'Set one consistent direction across these threads'
+      const seedScope=groupRestrictions(freshSeed.packet,q).length?'exception':'member'
+      const seedJoin={key:freshSeed.packet.key,version:freshSeed.version,scope:seedScope,reason:'Anchor thread for '+q}
+      group=joinCase({maintainer:true,question:q,answer:a,items:[seedJoin,addedJoin]})
+    }
+
+    logEvent({
+      source:'database',
+      action:'Added '+(addedRow.packet.type||'Issue')+' #'+num+' to case ('+effectiveScope+')',
+      target:clipLabel(group.question,60),
+      effect:'executed',
+      status:'ok',
+      detail:{groupId:group.id,addedKey,scope:effectiveScope,reason:classified.reason}
+    })
+
+    let advice=null
+    if(options.skipAdvice!==true){
+      try{
+        advice=await adviseGroupCase({id:group.id},{...options,reader:get})
+      }catch(err){
+        logEvent({source:'session',action:'Post-add advice skipped for #'+num,target:group.id,effect:'failed',status:'error',detail:{error:err?.message||String(err)}})
+      }
+    }
+
+    return {
+      groupId:group.id,
+      addedKey,
+      addedNumber:num,
+      addedType:addedRow.packet.type||'Issue',
+      scope:effectiveScope,
+      reason:classified.reason,
+      question:group.question,
+      totalThreads:group.items.length,
+      advice
     }
   }
   // Refresh open inbox & case threads from live GitHub, and optionally run seed-and-expand
@@ -1818,5 +1981,5 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
   const recall=(query,options)=>recallDecisions(list(),query,options)
   // Scale the input allowance with the register, including JSON escaping for two text fields per row.
   const caseBudget=()=>40000*(1+store.countCases())
-  return {prepareCase,evaluateCase,suggestGroups,expandSeed,refreshInbox,adviseGroupCase,addCaseOption,redraftCase,setAside,executeAction,runDecision,applyFollowUp,linkDecisionPr,refreshDecisionPr,refreshDecisionItemHead,reopenAction,markAction,executeThread,reopenThread,markThread,replyThread,draftThread,adviseSingleThread,draftSplitScope,splitScopeThread,draftGroupSplitScope,splitScopeCase,openReviewChat,openPrSession,openVerifySession,verifyAgainstMain,syncFollowUp,hydratePrStats,restoreConnection,getSettings,updateSettings,getModels,connectRepo,importTheme,customThemeCss,getLogs,logEvent,recall,caseBudget,list,load,change,review,annotate,draft,record,reconcile,joinCase,saveCase,close:()=>store.close()}
+  return {prepareCase,evaluateCase,suggestGroups,expandSeed,addThreadToCase,refreshInbox,adviseGroupCase,addCaseOption,redraftCase,setAside,executeAction,runDecision,applyFollowUp,linkDecisionPr,refreshDecisionPr,refreshDecisionItemHead,reopenAction,markAction,executeThread,reopenThread,markThread,replyThread,draftThread,adviseSingleThread,draftSplitScope,splitScopeThread,draftGroupSplitScope,splitScopeCase,openReviewChat,openPrSession,openVerifySession,verifyAgainstMain,syncFollowUp,hydratePrStats,restoreConnection,getSettings,updateSettings,getModels,connectRepo,importTheme,customThemeCss,getLogs,logEvent,recall,caseBudget,list,load,change,review,annotate,draft,record,reconcile,joinCase,saveCase,close:()=>store.close()}
 }

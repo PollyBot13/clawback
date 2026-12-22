@@ -691,3 +691,56 @@ export async function adviseCase({group,prDetails=[],prior=[],mainCheck=null,ver
   },[group.id,group.items.map(i=>[i.key,i.version]),mainCheck?.mainSha||'',verification?.at||'','case-advise'])
   return {...res,...(mainCheck?{mainCheck}:{}),...(verification?.summary?{verificationAt:verification.at}:{}),model,trace,at:new Date().toISOString(),caseId:group.id}
 }
+
+// Classify one maintainer-added thread against an existing shared case (or standalone seed thread)
+// so the maintainer can drop any #number/URL into a case and let Clawback determine its scope & rationale.
+export async function classifyThreadForCase({repo,question='',answer='',existingItems=[],addedThread,prFiles=[],prior=[]},options={}){
+  const {ask,model,trace}=inference(options)
+  const needsFraming=!String(question||'').trim()
+  const existing=existingItems.slice(0,20).map(i=>({
+    id:i.id,type:i.type||'Issue',title:i.title,author:i.author,
+    separate:Boolean(i.exclusion),why:(i.why||'').slice(0,180),body:(i.body||'').slice(0,400)
+  }))
+  const added={
+    id:addedThread.id,
+    type:addedThread.type||'Issue',
+    title:addedThread.title,
+    author:addedThread.author,
+    labels:(addedThread.labels||[]).slice(0,6),
+    changedFiles:addedThread.changedFiles,
+    additions:addedThread.additions,
+    deletions:addedThread.deletions,
+    files:prFiles.slice(0,12),
+    body:(addedThread.body||'').slice(0,1400)
+  }
+  const input={
+    repo,
+    ...(question?{caseQuestion:question}:{}),
+    ...(answer?{startingDirection:answer}:{}),
+    existingThreads:existing,
+    addedThread:added,
+    priorDecisions:prior.slice(0,2).map(h=>({id:h.decision?.id,question:h.decision?.question,answer:h.decision?.answer}))
+  }
+  const instruction=needsFraming
+    ?'A maintainer wants to investigate these threads together in one decision case. Determine how the newly added thread (#'+added.id+') relates to the existing thread(s): set scope to "member" if it depends on the same policy/fix decision, "partial" if it only partly overlaps or covers a subset, or "exception" if it is a related but separate need that should be handled independently. Also write a crisp shared decision question (ending with ?) and a concise starting direction covering both threads, plus a short reason (under 25 words) for why #'+added.id+' has that scope. Return ONLY JSON: {"scope":"member|partial|exception","reason":"...","question":"...?","answer":"..."}.'
+    :'A maintainer added thread #'+added.id+' to an existing decision case so Clawback can investigate it in context. Determine its scope within this case: "member" if handling #'+added.id+' depends on the same policy/fix decision, "partial" if it only partly overlaps or addresses a subset, or "exception" if it is a distinct/separate need to keep separate from the main ruling. Give a concise grounded reason (under 25 words). Return ONLY JSON: {"scope":"member|partial|exception","reason":"..."}.'
+  const res=await ask('Investigating #'+added.id+' in case context',instruction,input,d=>{
+    requireThat(d&&typeof d==='object','Return a JSON object.')
+    const rawScope=String(d.scope||'').trim().toLowerCase()
+    const scope=['member','partial','exception'].includes(rawScope)?rawScope
+      :/part|subset/.test(rawScope)?'partial'
+      :/exc|sep|unrelated|distinct/.test(rawScope)?'exception'
+      :'member'
+    const reason=line(d.reason,'scope explanation',260)
+    if(needsFraming){
+      return {
+        scope,
+        reason,
+        question:line(d.question,'shared question',300),
+        answer:line(d.answer,'starting direction',200)
+      }
+    }
+    return {scope,reason}
+  },[repo,question,existing.map(e=>e.id),added.id,addedThread.updated||'','add-thread'])
+  return {...res,model,trace,at:new Date().toISOString()}
+}

@@ -1,6 +1,7 @@
 // First-run Welcome & Quick-Start screen (shown on #home before any repository is scanned).
 // Keeps orientation, live readiness checks, and 1-click Connect & Scan cleanly above the fold.
 import {buildSimpleWorkflowSvg} from './help.js'
+import {refreshJobs} from './jobs-ui.js'
 import {button,details,el,field,link,main,notice,request,turn} from './view.js'
 
 const DEMO_REPO='openclaw/openclaw'
@@ -156,8 +157,9 @@ export function renderWelcome(state,{onReady}={}){
       statusLine.className='connect-status '+(conn?.trainingMode?'connect-readonly':'receipt-ok')
       statusLine.textContent='Connected to '+repoName+(conn?.trainingMode?' (Dry run mode — zero GitHub writes)':'')+'. Scanning '+limit+' open '+(includePRs?'threads':'issues')+'…'
       await request('/scan',{repo:repoName,order:orderSel.value,limit,includePRs,startPage:1})
+      refreshJobs()
       if(n!==turn())return
-      notice.textContent='Scanned '+repoName+' — ready to review.'
+      notice.textContent='Scanned '+repoName+' — clustering cases & generating OpenClaw advice in the background.'
       if(location.hash==='#home'||!location.hash){
         if(onReady)await onReady()
       }else{

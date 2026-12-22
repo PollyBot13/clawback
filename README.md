@@ -12,7 +12,7 @@ Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk 
 
 ## Key Capabilities (`v1.0.9`)
 
-- **Zero-Friction Gateway-Managed Onboarding:** Installing the Agent Template or plugin automatically starts the local Decision Desk (`127.0.0.1:4318`) whenever the OpenClaw Gateway runs, shares `<stateDir>/clawback` automatically with the `clawback` agent, trusts `gateway.controlUi.allowedOrigins` (including Tailscale ephemeral Portal ports), provides `openclaw clawback` (`status` / `start` / `open`), and greets new maintainers with a clean `BOOTSTRAP.md` opening message + single-screen **Welcome** flow (live `gh`/model/agent readiness checks, 1-click **Connect & scan**, and 1-click **Try `openclaw/openclaw` (Dry run)**).
+- **Zero-Friction UI-First Onboarding:** Installing the Agent Template automatically starts the Gateway-managed Decision Desk (`4318`), opens an adaptive OpenClaw **Web preview** / Portal link matching how you connect (Tailscale HTTPS, private ingress, LAN TLS, or localhost — zero hardcoded localhost links or CLI commands required), unlocks via a single-use 2-minute `clawback_unlock_code` right from OpenClaw chat, and greets maintainers with a single-screen **Welcome** flow (live `gh`/model/agent readiness checks, 1-click **Connect & scan**, and 1-click **Try `openclaw/openclaw` (Dry run)**).
 - **Multi-Repo Decision Desk:** Connect and switch between multiple GitHub repositories in one Portal, each with an isolated SQLite register (`<stateDir>/clawback/repos/<slug>/queue.sqlite`), plus optional single-repo pinned mode (`CLAWBACK_PRIVATE_REPO` / `--repo`).
 - **Dry run vs. Live Execution:** New repos on the Welcome screen start in safe **Dry run mode** by default; read-only repos (e.g., `openclaw/openclaw`) automatically enforce Dry run mode (live read-only GitHub preflight checks + zero writes). Write-capable repos gate every live write (close, reply, split scope, Follow-up batch) behind an explicit **Live Confirm Bar**, authenticated content-bound execution receipts (unpredictable nonces, expected GitHub actor authentication, persisted comment ID validation, and canonical reply digests), lock checks, and **PR head-SHA drift guards**.
 - **Case Desk (`#group/:id`) & Single-Thread Desk (`#case/:key`):**
@@ -23,7 +23,7 @@ Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk 
   - **+ Try your own policy → Evaluate with OpenClaw** evaluates a custom rule across multi-batch clusters in the background without losing edits or cancelling on navigation.
   - **Inline PR diff viewer** for both timeline-linked PRs on issues and standalone PRs (`Inspect PR #N diff →`).
   - **Split scope** (single-thread and group-level) drafts narrow follow-up issues, verifies creation, posts reciprocal backlinks, and tracks leftover scope in Follow-up without prematurely staging closure.
-- **Floating Bottom Background Activity Bar (`#jobs-bar`):** Long-running OpenClaw jobs (`Get OpenClaw advice`, `Verify against main`, `Evaluate policy`, `Compare options`, `Expand related threads`, `Find related cases`, multi-action Follow-up batches) float cleanly at the bottom of the viewport with dynamic scroll clearance (expanding upward on click), survive tab/case/repo navigation, and offer 1-click **Retry** on failed runs.
+- **Floating Bottom Background Activity Bar (`#jobs-bar`):** Automatic background clustering & OpenClaw closure plans launch immediately as cases are loaded (`Load next cases`, `Connect & scan`, `+ Add thread to case`, `Verify against main`, `Evaluate policy`, `Expand related threads`, multi-action Follow-up batches), run with bounded concurrency, show full untruncated errors with 1-click **Copy error** and **Retry**, and survive tab/case/repo navigation.
 - **Follow-up Workspace (`#followup/:id` & `#thread-followup/:key`):**
   - Always-available **Open PR handoff chat ↗** and **Link PR** on open Follow-up decisions, plus per-PR **Open PR chat ↗** and **Diff on GitHub ↗** on open PR rows.
   - Detects live author replies (`Check GitHub`), linked PR merge transitions (`Merged to main`), and GitHub external auto-closures (`Fixes #N` → `via #PR` progress legend).
@@ -69,6 +69,7 @@ template/
 | Agent Tool | `clawback_review` | Inspect a PR diff or attach revision-pinned review notes |
 | Agent Tool | `clawback_recall` | Search prior recorded decisions & exceptions (supports `repo`) |
 | Agent Tool | `clawback_link_pr` | Link/refresh a published or merged PR on Follow-up `D-id` (supports `repo`) |
+| Agent Tool | `clawback_unlock_code` | Mint a single-use 2-minute pairing code (`XXXX-XXXX`) for UI-first Portal sign-in (never exposes the master token) |
 | Gateway RPC | `clawback.queue` / `clawback.recall` / `clawback.record` | Operator dashboard bindings |
 
 ---
@@ -84,15 +85,13 @@ template/
 
 **Option A — Full Clawback Agent Template (creates dedicated `clawback` agent + `SOUL.md` + Gateway-managed Portal + `openclaw clawback` CLI):**
 
-Install straight from **OpenClaw Control UI → Add Agent → Browse Templates → Engineering → Clawback**, or via CLI:
+Install straight from **OpenClaw Control UI → New agent → Browse templates → Engineering → Clawback**, or via CLI:
 ```bash
 openclaw templates add @pollybot13/clawback --accept-capabilities
-openclaw gateway restart
-openclaw clawback open
 ```
-*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.9.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`.)*
+*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.10.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`. Note: on fresh OpenClaw installs `plugins.allow` is unset so 1-click Add works out of the box; on allowlist-hardened Gateways with an explicit `plugins.allow` list, add `"clawback"` to `plugins.allow` first.)*
 
-Once installed and the Gateway is running, Clawback automatically starts its local Decision Desk at `http://127.0.0.1:4318` (and works directly through **OpenClaw Control UI → Portals** over localhost or Tailscale without setting `PUBLIC_URL`), sharing `<stateDir>/clawback` with the `clawback` agent. Use `openclaw clawback status` to verify Portal health, `gh` auth, and OpenClaw model readiness.
+Once installed, Clawback opens an adaptive OpenClaw **Web preview** / Portal link directly inside chat (adapting automatically to Tailscale HTTPS, private ingress, LAN TLS, or localhost) and mints a single-use 2-minute unlock code on demand via `clawback_unlock_code` — no terminal required. Optional CLI helpers (`openclaw clawback status`, `openclaw clawback open`, `openclaw clawback token`) remain available for terminal workflows.
 
 **Option B — Install as a Gateway Code Plugin (adds `clawback_*` tools, Gateway-managed Portal & `openclaw clawback` CLI to existing agents):**
 ```bash

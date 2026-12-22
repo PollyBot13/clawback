@@ -70,7 +70,8 @@
       "clawback_propose",
       "clawback_review",
       "clawback_recall",
-      "clawback_link_pr"
+      "clawback_link_pr",
+      "clawback_unlock_code"
     ]
   },
   "dashboard": {

@@ -289,7 +289,7 @@ export async function consult(prompt,model=defaultModel,signal,{runCli=spawnOpen
   }
 
   const label=ref||'OpenClaw automatic model'
-  throw Error('Model inference failed ('+label+')'+(lastError?': '+lastError.slice(0,220):'. Check your OpenClaw model configuration in Settings.'))
+  throw Error('Model inference failed ('+label+')'+(lastError?': '+lastError.slice(0,1800):'. Check your OpenClaw model configuration in Settings.'))
 }
 
 // Seed a durable Gateway review/PR/verify handoff session with Clawback's validated case summary

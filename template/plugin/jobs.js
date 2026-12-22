@@ -4,10 +4,22 @@
 
 const MAX_HISTORY=40
 
-export function createJobManager(){
+export function createJobManager({maxConcurrent=2}={}){
   const jobs=[]
   const controllers=new Map()
+  const waitQueue=[]
+  let activeCount=0
   let seq=0
+  const concurrencyLimit=Math.max(1,Math.min(6,Number(maxConcurrent)||2))
+
+  function drainQueue(){
+    while(activeCount<concurrencyLimit&&waitQueue.length){
+      const next=waitQueue.shift()
+      if(!next||next.cancelled)continue
+      activeCount++
+      next.run()
+    }
+  }
 
   function prune(){
     while(jobs.length>MAX_HISTORY){
@@ -77,8 +89,15 @@ export function createJobManager(){
       }
     }
 
-    ;(async()=>{
+    const execute=async()=>{
       try{
+        if(controller.signal.aborted){
+          job.status='error'
+          job.error='Cancelled.'
+          job.stage='Cancelled'
+          return
+        }
+        if(meta.queuedStage&&job.stage===meta.queuedStage)job.stage=meta.stage||'Starting OpenClaw…'
         const out=await fn({progress,signal:controller.signal,job})
         if(controller.signal.aborted){
           job.status='error'
@@ -89,7 +108,7 @@ export function createJobManager(){
           job.stage='Complete'
           if(out&&typeof out==='object'){
             if(typeof out.href==='string'&&out.href)job.href=out.href
-            if(typeof out.summary==='string'&&out.summary)job.summary=out.summary.slice(0,240)
+            if(typeof out.summary==='string'&&out.summary)job.summary=out.summary.slice(0,320)
             if(typeof out.title==='string'&&out.title)job.title=out.title.slice(0,140)
             if(typeof out.external==='boolean')job.external=out.external
             if(Number.isInteger(out.selectChoice))job.selectChoice=out.selectChoice
@@ -98,13 +117,43 @@ export function createJobManager(){
         }
       }catch(err){
         job.status='error'
-        job.error=controller.signal.aborted?'Cancelled.':(err?.message||'Task failed.')
+        job.error=controller.signal.aborted?'Cancelled.':String(err?.message||'Task failed.').slice(0,2000)
         job.stage=controller.signal.aborted?'Cancelled':'Failed'
       }finally{
         job.finishedAt=new Date().toISOString()
         controllers.delete(id)
+        if(meta.pooled){
+          activeCount=Math.max(0,activeCount-1)
+          drainQueue()
+        }
       }
-    })()
+    }
+
+    if(meta.pooled){
+      const entry={cancelled:false,run:execute}
+      controller.signal.addEventListener('abort',()=>{
+        if(entry.cancelled)return
+        const idx=waitQueue.indexOf(entry)
+        if(idx>=0){
+          entry.cancelled=true
+          waitQueue.splice(idx,1)
+          job.status='error'
+          job.error='Cancelled.'
+          job.stage='Cancelled'
+          job.finishedAt=new Date().toISOString()
+          controllers.delete(id)
+        }
+      },{once:true})
+      if(activeCount>=concurrencyLimit){
+        job.stage=meta.queuedStage||'Queued…'
+        waitQueue.push(entry)
+      }else{
+        activeCount++
+        execute()
+      }
+    }else{
+      execute()
+    }
 
     return {job:snapshot(job),deduped:false}
   }
@@ -144,7 +193,7 @@ export function createJobManager(){
       fail(msg){
         job.status='error'
         job.stage='Failed'
-        job.error=String(msg||'Task failed.').slice(0,240)
+        job.error=String(msg||'Task failed.').slice(0,2000)
         job.finishedAt=new Date().toISOString()
       }
     }

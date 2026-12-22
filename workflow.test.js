@@ -154,7 +154,7 @@ test('agent and dashboard share the same register; no agent decision tool',async
     registerGatewayMethod:(name,fn,opts)=>methods[name]={fn,opts}})
   assert.equal(methods['clawback.record'].opts.scope,'operator.write')
   assert.equal(methods['clawback.recall'].opts.scope,'operator.read')
-  assert.deepEqual(Object.keys(tools),['clawback_queue','clawback_propose','clawback_review','clawback_recall','clawback_link_pr'])
+  assert.deepEqual(Object.keys(tools),['clawback_queue','clawback_propose','clawback_review','clawback_recall','clawback_link_pr','clawback_unlock_code'])
   await tools.clawback_propose.execute('1',{...base,action:'Keep open',source:'https://github.com/'+repo+'/issues/1',reason:'Needs proof',gap:'Test missing'})
   const call=async(name,params)=>{
     let reply
