@@ -22,6 +22,7 @@ const PROVIDER_LABELS={
 
 export const AUTO_MODEL=''
 export const defaultReviewAgent=process.env.CLAWBACK_REVIEW_AGENT||'main'
+export const defaultVerifyAgent=process.env.CLAWBACK_VERIFY_AGENT||defaultReviewAgent
 
 export function normalizeModelRef(raw,{allowBareLegacy=false}={}){
   if(raw===undefined||raw===null)return AUTO_MODEL

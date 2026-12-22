@@ -97,10 +97,38 @@ function renderFormattedSummary(parent,md){
   return box
 }
 
+function renderOpenShellBanner(parent,sandbox){
+  if(!sandbox||sandbox.backend!=='openshell')return null
+  const blocked=Number(sandbox.blockedCount||0)
+  const banner=el(parent,'div',null,'openshell-banner'+(blocked>0?' has-blocks':''))
+  const head=el(banner,'div',null,'openshell-banner-head')
+  el(head,'span','NVIDIA OpenShell','openshell-tag')
+  el(head,'strong',blocked>0
+    ?('Blocked '+blocked+' out-of-policy action'+(blocked===1?'':'s'))
+    :'Policy enforced · 0 violations')
+  const metaParts=[]
+  if(sandbox.sandboxName)metaParts.push(sandbox.sandboxName)
+  if(sandbox.policyHash)metaParts.push('policy '+String(sandbox.policyHash).slice(0,10))
+  if(Number.isFinite(sandbox.allowedCount))metaParts.push(sandbox.allowedCount+' allowed')
+  if(metaParts.length)el(head,'span',metaParts.join(' · '),'openshell-meta')
+  if(Array.isArray(sandbox.blockedEvents)&&sandbox.blockedEvents.length){
+    const ul=el(banner,'ul',null,'openshell-events')
+    for(const ev of sandbox.blockedEvents.slice(0,5)){
+      const li=el(ul,'li')
+      el(li,'code',(ev.kind||'DENIED')+' ['+(ev.layer||'policy')+']')
+      li.append(' '+(ev.target||ev.detail||''))
+    }
+  }
+  return banner
+}
+
 function renderVerificationDrawer(box,{state,kind,adviseInput,onAdviseReady,verification,chatTarget,hasVerifySession}){
   const hasSaved=Boolean(verification?.summary)
-  const det=details(box,hasSaved?'Live verification findings ('+stamp(verification.at)+')':'Verification findings & manual re-evaluate')
+  const sb=verification?.sandbox
+  const sbSuffix=sb?.backend==='openshell'?(sb.blockedCount?(' · OpenShell blocked '+sb.blockedCount):' · OpenShell'):''
+  const det=details(box,hasSaved?'Live verification findings ('+stamp(verification.at)+sbSuffix+')':'Verification findings & manual re-evaluate')
   det.classList.add('verify-attach')
+  if(sb?.backend==='openshell')renderOpenShellBanner(det,sb)
   const preview=hasSaved?renderFormattedSummary(det,verification.summary):null
   const area=el(det,'textarea')
   area.rows=5

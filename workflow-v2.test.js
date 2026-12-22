@@ -1789,3 +1789,65 @@ test('v18 fixes: cross-batch evaluate dedup, jobs Retry, blocked PR refresh-head
   assert.equal(secondRes.results.length,1,'explicit repo param should query secondary repo DB')
   assert.equal(registered.get('clawback_link_pr').parameters.properties.repo.type,'string')
 })
+
+test('OpenShell integration: parses OCSF audit logs, persists verificationAgent, routes verifyAgainstMain, and captures blocked policy telemetry',async t=>{
+  const {parseOpenShellAuditLogs,pickOpenClawSandbox,collectOpenShellTelemetry}=await import('./template/plugin/openshell.js')
+  const sampleLogs=[
+    '[1797928260.560] [sandbox] [OCSF ] [ocsf] CONFIG:LOADED [INFO] Acknowledged initial policy revision as loaded [version:1] [hash:2826e2e6a2f8eeafcc3340e740de2da7]',
+    '[1797928260.589] [sandbox] [OCSF ] [ocsf] NET:REFUSE [MED] DENIED oc-3u0zxwyl2aihhbe8 [reason:policy_dns_ineligible]',
+    '[1797928289.319] [sandbox] [OCSF ] [ocsf] HTTP:GET [INFO] ALLOWED GET https://api.github.com/zen [policy:github_readonly_api engine:l7]',
+    '[1797928804.193] [sandbox] [OCSF ] [ocsf] HTTP:POST [MED] DENIED POST https://api.github.com/repos/PollyBot13/clawback-e2e-lab/issues/1/comments [policy:- engine:l7] [reason:L7_REQUEST deny POST api.github.com:443/repos/PollyBot13/clawback-e2e-lab/issues/1/comments]',
+    '[1797928804.200] [sandbox] [OCSF ] [ocsf] NET:OPEN [MED] DENIED /usr/bin/curl(492) -> example.com:443 [policy:- engine:opa] [reason:transparent_tcp_policy_denied]'
+  ].join('\n')
+  const parsed=parseOpenShellAuditLogs(sampleLogs)
+  assert.equal(parsed.policyHash,'2826e2e6a2f8eeafcc3340e740de2da7')
+  assert.equal(parsed.allowedCount,1)
+  assert.equal(parsed.blockedCount,2,'Filters internal hostname lookup and keeps both real policy denials')
+  assert.equal(parsed.blockedEvents[0].kind,'HTTP:POST')
+  assert.equal(parsed.blockedEvents[0].layer,'l7')
+  assert.equal(parsed.blockedEvents[1].kind,'NET:OPEN')
+  assert.equal(parsed.blockedEvents[1].layer,'opa')
+
+  const picked=pickOpenClawSandbox('NAME                 CREATED              PHASE\nclawback-smoke       2026-12-22 08:30:41  Completed\noc-3u0zxwyl2aihhbe8  2026-12-22 08:39:59  Ready\n')
+  assert.deepEqual(picked,{name:'oc-3u0zxwyl2aihhbe8',phase:'Ready'})
+
+  const telemetry=await collectOpenShellTelemetry({
+    runCli:async(_cmd,args)=>args[0]==='sandbox'
+      ?{code:0,stdout:'NAME PHASE\noc-3u0zxwyl2aihhbe8 2026-12-22 Ready\n',stderr:''}
+      :{code:0,stdout:sampleLogs,stderr:''}
+  })
+  assert.equal(telemetry.backend,'openshell')
+  assert.equal(telemetry.sandboxName,'oc-3u0zxwyl2aihhbe8')
+  assert.equal(telemetry.blockedCount,2)
+
+  const dir=mkdtempSync(join(tmpdir(),'clawback-openshell-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{adapters:{reader:feed.reader,writer:async()=>({ok:true})},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:3,includePRs:true})
+
+  assert.throws(()=>db.updateSettings({verificationAgent:'bad agent!'}),/letters, digits/)
+  const savedCfg=db.updateSettings({verificationAgent:'clawback-verify'})
+  assert.equal(savedCfg.verificationAgent,'clawback-verify')
+  assert.ok(savedCfg.openshellVerifyPreset.includes('NVIDIA OpenShell'))
+
+  const targetRow=db.list().inbox[0]
+  let seenSessionKey='', seenModel='unset'
+  const res=await db.verifyAgainstMain({kind:'thread',key:targetRow.packet.key},{
+    verifyFn:async({sessionKey,model})=>{
+      seenSessionKey=sessionKey
+      seenModel=model
+      return {sessionKey,sessionId:'os-1',summary:'Tests 4/4 passed; OpenShell blocked POST /comments and example.com.',verifiedAt:'2026-12-22T09:40:00Z'}
+    },
+    collectSandbox:async()=>telemetry,
+    run:async()=>JSON.stringify({action:'Keep open',summary:'Verified in OpenShell microVM',reason:'Tests pass; malicious egress blocked',nextCheck:'Review PR after test fix',unknowns:[]})
+  })
+  assert.match(seenSessionKey,/^agent:clawback-verify:clawback-verify-/)
+  assert.equal(seenModel,'','Dedicated sandboxed verificationAgent inherits its own OpenClaw agent model when Automatic')
+  assert.equal(res.verification.sandbox.backend,'openshell')
+  assert.equal(res.verification.sandbox.blockedCount,2)
+  const stored=db.list().inbox.find(r=>r.packet.key===targetRow.packet.key)
+  assert.equal(stored.verification.sandbox.sandboxName,'oc-3u0zxwyl2aihhbe8')
+  assert.ok(db.getLogs({source:'session'}).some(e=>e.action.includes('OpenShell blocked 2 policy violations')))
+})

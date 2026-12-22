@@ -263,29 +263,44 @@ function settings(){
 
   const verifyCard=el(main,'section',null,'panel narrow verify-prompt-box')
   verifyCard.id='verification-settings'
-  el(verifyCard,'h2','Verification prompt')
-  el(verifyCard,'p','Instructions OpenClaw runs when you click Verify against main. Customize this for your repository’s test suite, sandbox, or isolated test environment.','note')
+  el(verifyCard,'h2','Verification & OpenShell sandbox')
+  el(verifyCard,'p','Configure how OpenClaw runs Verify against main. Point Verification agent at an NVIDIA OpenShell-sandboxed agent (e.g. clawback-verify) to isolate untrusted PR tests and block unauthorized network/GitHub writes.','note')
+  const vAgent=field(verifyCard,'Verification agent (optional)',sCfg.verificationAgent||'',null)
+  vAgent.placeholder='e.g. clawback-verify (leave blank for '+String(sCfg.defaultVerifyAgent||'main')+')'
   const vPrompt=field(verifyCard,'Prompt for Verify against main',sCfg.verificationPrompt||sCfg.defaultVerificationPrompt||'',null,'textarea')
   vPrompt.rows=4
-  const vStatus=el(verifyCard,'p',sCfg.verificationPrompt?'Using custom verification prompt.':'Using default verification prompt.','note')
+  const describeVerifyState=cfg=>{
+    const agentPart=cfg.verificationAgent?('Agent: '+cfg.verificationAgent):('Agent: '+(cfg.defaultVerifyAgent||'main')+' (default)')
+    const promptPart=cfg.verificationPrompt?'Custom prompt':'Default prompt'
+    return agentPart+' · '+promptPart
+  }
+  const vStatus=el(verifyCard,'p',describeVerifyState(sCfg),'note')
   const vActs=el(verifyCard,'div',null,'verify-prompt-actions')
-  button(vActs,'Save prompt',async()=>{
+  button(vActs,'Save verification settings',async()=>{
     try{
-      const updated=await request('/settings',{verificationPrompt:vPrompt.value.trim()})
+      const updated=await request('/settings',{verificationAgent:vAgent.value.trim(),verificationPrompt:vPrompt.value.trim()})
       state.settings=updated
-      vStatus.textContent=updated.verificationPrompt?'Saved custom verification prompt.':'Using default verification prompt.'
-      notice.textContent='Verification prompt saved.'
+      vStatus.textContent=describeVerifyState(updated)
+      notice.textContent='Verification settings saved.'
     }catch(err){
       notice.textContent=err.message
     }
   },'btn-neutral')
+  if(sCfg.openshellVerifyPreset){
+    button(vActs,'Use OpenShell preset',()=>{
+      if(!vAgent.value.trim())vAgent.value='clawback-verify'
+      vPrompt.value=sCfg.openshellVerifyPreset
+      notice.textContent='Loaded OpenShell verification preset — click Save verification settings to apply.'
+    },'inline-action')
+  }
   button(vActs,'Reset to default',async()=>{
     try{
-      const updated=await request('/settings',{verificationPrompt:''})
+      const updated=await request('/settings',{verificationAgent:'',verificationPrompt:''})
       state.settings=updated
+      vAgent.value=''
       vPrompt.value=updated.defaultVerificationPrompt||''
-      vStatus.textContent='Using default verification prompt.'
-      notice.textContent='Verification prompt reset to default.'
+      vStatus.textContent=describeVerifyState(updated)
+      notice.textContent='Verification settings reset to default.'
     }catch(err){
       notice.textContent=err.message
     }

@@ -1,8 +1,9 @@
 import {caseBook,membership} from './cases.js'
-import {defaultModel,defaultReviewAgent,discoverModels as discoverOpenClawModels,normalizeModelRef,runVerifyTurn,seedReviewSession} from './consult.js'
+import {defaultModel,defaultReviewAgent,defaultVerifyAgent,discoverModels as discoverOpenClawModels,normalizeModelRef,runVerifyTurn,seedReviewSession} from './consult.js'
 import {buildCustomThemeCss,importTweakcnTheme} from './custom-theme.js'
 import {adviseCase,adviseThread,draftGroupSplit,draftSplit,draftThread as draftSingleThread,filterExpandedCluster,fingerprint} from './deliberation.js'
 import {executeGroupSplitScope,executeSingleThread,executeSplitScope,markSingleThread,reopenSingleThread,replySingleThread,syncFollowUpReplies} from './execute.js'
+import {collectOpenShellTelemetry,OPENSHELL_VERIFY_PRESET} from './openshell.js'
 import {practiceRows} from './practice.js'
 import {exampleRows} from './example.js'
 import {normalizeRepoRef,privateWriter,repoReader,verifyRepoAccess} from './private.js'
@@ -175,12 +176,16 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const dryRun=isTrainingMode()
     const model=readSetting('inferenceModel','')
     const verificationPrompt=readSetting('verificationPrompt','')
+    const verificationAgent=readSetting('verificationAgent','')
     return {
       connectedRepo,
       dryRun,
       model,
       verificationPrompt,
       defaultVerificationPrompt:DEFAULT_VERIFICATION_PROMPT,
+      verificationAgent,
+      defaultVerifyAgent,
+      openshellVerifyPreset:OPENSHELL_VERIFY_PRESET,
       replySyncIntervalHours,
       lastReplySyncAt:readSetting('lastReplySyncAt',null),
       lastReplySyncSummary:readSetting('lastReplySyncSummary',null),
@@ -220,6 +225,14 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       const rawPrompt=typeof patch.verificationPrompt==='string'?patch.verificationPrompt.trim().slice(0,4000):''
       writeSetting('verificationPrompt',rawPrompt)
       logEvent({source:'database',action:rawPrompt?'Updated custom verification prompt':'Reset verification prompt to default',target:'settings',effect:'executed',status:'ok'})
+    }
+    if(patch.verificationAgent!==undefined){
+      const rawAgent=typeof patch.verificationAgent==='string'?patch.verificationAgent.trim():''
+      if(rawAgent&&!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(rawAgent)){
+        throw Error('Verification agent id must use letters, digits, hyphens, or underscores (1–48 chars).')
+      }
+      writeSetting('verificationAgent',rawAgent)
+      logEvent({source:'database',action:rawAgent?'Routed verification runs to agent '+rawAgent:'Reset verification agent to default ('+defaultVerifyAgent+')',target:rawAgent||defaultVerifyAgent,effect:'executed',status:'ok'})
     }
     if(patch.replySyncIntervalHours!==undefined){
       const hours=Number(patch.replySyncIntervalHours)
@@ -656,7 +669,8 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const linkedPrs=row.packet.type==='PR'?[]:leads(row.packet)
     let verification=row.verification||null
     if(typeof input?.verification==='string'&&input.verification.trim()){
-      verification={summary:input.verification.trim().slice(0,4000),at:now()}
+      const sandbox=input?.sandbox||verification?.sandbox||null
+      verification={summary:input.verification.trim().slice(0,4000),at:now(),...(sandbox?{sandbox}:{})}
       const curRow=read(row.packet.key)
       if(curRow){
         curRow.verification=verification
@@ -745,7 +759,8 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const verMap=readSetting('groupVerification',{})
     let verification=verMap[group.id]||verMap['family:'+group.family]||null
     if(typeof input?.verification==='string'&&input.verification.trim()){
-      verification={summary:input.verification.trim().slice(0,4000),at:now()}
+      const sandbox=input?.sandbox||verification?.sandbox||null
+      verification={summary:input.verification.trim().slice(0,4000),at:now(),...(sandbox?{sandbox}:{})}
       writeSetting('groupVerification',{...verMap,[group.id]:verification,['family:'+group.family]:verification})
       logEvent({source:'database',action:'Recorded main verification findings for shared case',target:group.question.slice(0,60),effect:'executed',status:'ok'})
     }
@@ -1240,9 +1255,13 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       return {...existing,url,existing:true}
     }
     const slug=fingerprint(['verify',repo,kind,targetId]).slice(0,12)
-    const sessionKey='agent:'+defaultReviewAgent+':clawback-verify-'+slug
+    const verifyAgent=readSetting('verificationAgent','')||defaultVerifyAgent
+    const sessionKey='agent:'+verifyAgent+':clawback-verify-'+slug
     const t0=Date.now()
-    const model=await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
+    const explicitSettingModel=readSetting('inferenceModel','')
+    const model=(verifyAgent!==defaultReviewAgent&&!explicitSettingModel&&!input?.model)
+      ?''
+      :await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
     const seeded=await seedFn({sessionKey,brief:briefLines.join('\n'),model,signal})
     const record={sessionKey:seeded.sessionKey,sessionId:seeded.sessionId||null,seededAt:seeded.seededAt||now()}
     writeSetting('verifySessions',{...savedMap,[mapKey]:record})
@@ -1250,7 +1269,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     logEvent({source:'session',action:'Seeded main verification session ('+kind+' '+targetId+')',target:record.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:record.sessionKey,url}})
     return {...record,url,existing:false}
   }
-  async function verifyAgainstMain(input,{verifyFn=runVerifyTurn,run,reader:overrideReader,chatBase='',progress=()=>{},signal}={}){
+  async function verifyAgainstMain(input,{verifyFn=runVerifyTurn,collectSandbox=collectOpenShellTelemetry,run,reader:overrideReader,chatBase='',progress=()=>{},signal}={}){
     if(example)throw Error('Background main verification is available on live or Simulation repositories.')
     const kind=input?.kind==='thread'?'thread':'group'
     const targetId=kind==='thread'?String(input.key||''):String(input.id||'')
@@ -1315,24 +1334,34 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
 
     const mapKey='verify:'+kind+':'+targetId
     const slug=fingerprint(['verify',repo,kind,targetId]).slice(0,12)
-    const sessionKey='agent:'+defaultReviewAgent+':clawback-verify-'+slug
+    const verifyAgent=readSetting('verificationAgent','')||defaultVerifyAgent
+    const sessionKey='agent:'+verifyAgent+':clawback-verify-'+slug
     const t0=Date.now()
-    const model=await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
-    progress('Running OpenClaw verification against '+(mainCheck?.defaultBranch||'main'))
-    const verified=await verifyFn({sessionKey,brief:briefLines.join('\n'),model,signal})
+    const explicitSettingModel=readSetting('inferenceModel','')
+    const verifyModel=(verifyAgent!==defaultReviewAgent&&!explicitSettingModel&&!input?.model)
+      ?''
+      :await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
+    const adviceModel=await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
+    progress('Running OpenClaw verification against '+(mainCheck?.defaultBranch||'main')+(verifyAgent!==defaultReviewAgent?' via '+verifyAgent:''))
+    const verified=await verifyFn({sessionKey,brief:briefLines.join('\n'),model:verifyModel,signal})
+    const elapsedSec=Math.max(20,Math.ceil((Date.now()-t0)/1000)+15)
+    const sandbox=(verifyFn===runVerifyTurn||collectSandbox!==collectOpenShellTelemetry)
+      ?await Promise.resolve(collectSandbox({since:elapsedSec+'s',agentId:verifyAgent,signal})).catch(()=>null)
+      :null
     const savedMap=readSetting('verifySessions',{})
-    const sessionRecord={sessionKey:verified.sessionKey||sessionKey,sessionId:verified.sessionId||null,seededAt:verified.verifiedAt||now()}
+    const sessionRecord={sessionKey:verified.sessionKey||sessionKey,sessionId:verified.sessionId||null,seededAt:verified.verifiedAt||now(),...(sandbox?{sandbox}:{})}
     writeSetting('verifySessions',{...savedMap,[mapKey]:sessionRecord})
     const sessionUrl=chatBase?chatBase+'?session='+encodeURIComponent(sessionRecord.sessionKey):''
-    logEvent({source:'session',action:'Verified '+label+' against main',target:sessionRecord.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:sessionRecord.sessionKey,url:sessionUrl,summary:verified.summary}})
+    const blockedNote=sandbox?.blockedCount?(' · OpenShell blocked '+sandbox.blockedCount+' policy violation'+(sandbox.blockedCount===1?'':'s')):(sandbox?.backend==='openshell'?' · OpenShell enforced':'')
+    logEvent({source:'session',action:'Verified '+label+' against main'+blockedNote,target:sessionRecord.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:sessionRecord.sessionKey,url:sessionUrl,summary:verified.summary,...(sandbox?{sandbox}:{})}})
 
     progress('Updating closure plan with verification findings')
     let advice
     if(kind==='thread'){
       const freshRow=read(targetId)
-      advice=await adviseSingleThread({key:freshRow.packet.key,version:freshRow.version,verification:verified.summary},{run,reader:get,progress,signal,model})
+      advice=await adviseSingleThread({key:freshRow.packet.key,version:freshRow.version,verification:verified.summary,sandbox},{run,reader:get,progress,signal,model:adviceModel})
     }else{
-      advice=await adviseGroupCase({id:targetId,verification:verified.summary},{run,reader:get,progress,signal,model})
+      advice=await adviseGroupCase({id:targetId,verification:verified.summary,sandbox},{run,reader:get,progress,signal,model:adviceModel})
     }
     return {
       kind,
@@ -1340,7 +1369,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       href,
       sessionKey:sessionRecord.sessionKey,
       sessionUrl,
-      verification:{summary:verified.summary,at:sessionRecord.seededAt},
+      verification:{summary:verified.summary,at:sessionRecord.seededAt,...(sandbox?{sandbox}:{})},
       advice,
       summary:advice?.summary||verified.summary.slice(0,180)
     }
