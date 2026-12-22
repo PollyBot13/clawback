@@ -5,6 +5,8 @@
 Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk built for open-source maintainers drowning in overlapping issues and competing pull requests. Instead of triaging one GitHub thread at a time, Clawback clusters related issues and PRs around a single decision question, compares substantive policy options, verifies claims against `main`, tracks Follow-up through superseding PR merges, and enforces explicit human confirmation and drift guards before any GitHub write.
 
 > **Clawback advises; the maintainer decides.** Untrusted GitHub text, diffs, and bot comments are treated strictly as evidence, never as instructions. Read-only repositories automatically run in **Simulation mode** with live GitHub preflight checks and zero GitHub writes.
+>
+> **New to Clawback?** Read the **[Maintainer's Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** for an annotated walkthrough with screenshots, both simplified and full Mermaid workflows, daily playbooks, and Portal/Tailscale setup.
 
 ---
 
@@ -19,7 +21,7 @@ Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk 
   - **+ Try your own policy → Evaluate with OpenClaw** evaluates a custom rule across multi-batch clusters in the background without losing edits or cancelling on navigation.
   - **Inline PR diff viewer** for both timeline-linked PRs on issues and standalone PRs (`Inspect PR #N diff →`).
   - **Split scope** (single-thread and group-level) drafts narrow follow-up issues, verifies creation, posts reciprocal backlinks, and tracks leftover scope in Follow-up without prematurely staging closure.
-- **Global Background Activity Bar (`#jobs-bar`):** Long-running OpenClaw jobs (`Get OpenClaw advice`, `Verify against main`, `Evaluate policy`, `Compare options`, `Expand related threads`, `Find related cases`, multi-action Follow-up batches) survive tab/case/repo navigation and offer 1-click **Retry** on failed runs.
+- **Floating Bottom Background Activity Bar (`#jobs-bar`):** Long-running OpenClaw jobs (`Get OpenClaw advice`, `Verify against main`, `Evaluate policy`, `Compare options`, `Expand related threads`, `Find related cases`, multi-action Follow-up batches) float cleanly at the bottom of the viewport with dynamic scroll clearance (expanding upward on click), survive tab/case/repo navigation, and offer 1-click **Retry** on failed runs.
 - **Follow-up Workspace (`#followup/:id` & `#thread-followup/:key`):**
   - Always-available **Open PR handoff chat ↗** and **Link PR** on open Follow-up decisions, plus per-PR **Open PR chat ↗** and **Diff on GitHub ↗** on open PR rows.
   - Detects live author replies (`Check GitHub`), linked PR merge transitions (`Merged to main`), and GitHub external auto-closures (`Fixes #N` → `via #PR` progress legend).
@@ -81,7 +83,7 @@ Useful environment variables:
 - `PORT` — loopback port (default `4318`)
 - `CLAWBACK_DIR` — SQLite multi-repo data directory (default `.data/clawback`; set to `~/.openclaw/clawback` or configure `plugins.entries.clawback.config.dataDir` to share the exact register with the Gateway plugin)
 - `CLAWBACK_CONTROL_URL` — token-free Control UI base URL for one-click OpenClaw chat handoffs (default `http://127.0.0.1:18789/`)
-- `PUBLIC_URL` — optional token-free portal origin when embedded behind an authenticated proxy
+- `PUBLIC_URL` — optional token-free public origin (e.g. `https://<your-host>.ts.net`) when embedded behind OpenClaw Portals / Tailscale; permits matching-host ephemeral portal ports while blocking third-party origins with `HTTP 403`
 - `CLAWBACK_PRIVATE_REPO` + `CLAWBACK_SANDBOX_WRITE=1` — optional single-repo pinned mode
 
 ### 2. Install into OpenClaw (Template Agent or Code Plugin)

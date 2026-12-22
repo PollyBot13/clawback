@@ -8,10 +8,30 @@ import {privateReader,privateWriter} from './private.js'
 
 const port=Number(process.env.PORT||4318)
 const local='http://127.0.0.1:'+port
-const publicOrigin=new URL(process.env.PUBLIC_URL||local).origin
-const origins=[local,publicOrigin]
-// The Portal rewrites Host to localhost:PORT but preserves the browser Origin.
-const hosts=new Set([...origins.map(o=>new URL(o).host),'localhost:'+port])
+const localOrigins=new Set([local,'http://localhost:'+port])
+const publicUrl=process.env.PUBLIC_URL?new URL(process.env.PUBLIC_URL):null
+const publicOrigin=publicUrl?publicUrl.origin:local
+// OpenClaw Portals rewrites Host to localhost:PORT while preserving the browser Origin,
+// and may allocate ephemeral ports on the same Tailscale/public hostname across sessions.
+const hosts=new Set(['127.0.0.1:'+port,'localhost:'+port,...(publicUrl?[publicUrl.host]:[])])
+function isAllowedHost(rawHost){
+  if(!rawHost)return false
+  if(hosts.has(rawHost))return true
+  if(!publicUrl)return false
+  const hostOnly=String(rawHost).replace(/:\d+$/,'').toLowerCase()
+  return hostOnly===publicUrl.hostname.toLowerCase()
+}
+function isAllowedOrigin(rawOrigin){
+  if(!rawOrigin)return false
+  if(localOrigins.has(rawOrigin))return true
+  if(!publicUrl)return false
+  try{
+    const parsed=new URL(rawOrigin)
+    return parsed.protocol===publicUrl.protocol&&parsed.hostname.toLowerCase()===publicUrl.hostname.toLowerCase()
+  }catch{
+    return false
+  }
+}
 const dir=process.env.CLAWBACK_DIR||'.data/clawback'
 const privateRepo=process.env.CLAWBACK_PRIVATE_REPO
 // Operator configuration only. No Gateway credentials or commands in the desk.
@@ -178,7 +198,7 @@ createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
   res.setHeader('Content-Security-Policy',"default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' "+(process.env.PUBLIC_URL?publicOrigin.replace(/:\d+$/,'')+':*':""))
   res.setHeader('X-Content-Type-Options','nosniff')
-  if(!hosts.has(req.headers.host))return res.writeHead(403).end()
+  if(!isAllowedHost(req.headers.host))return res.writeHead(403).end()
   const [url,qs='']=req.url.split('?')
   const params=new URLSearchParams(qs)
   const training=url.startsWith('/practice/')
@@ -242,7 +262,7 @@ createServer(async(req,res)=>{
       return res.writeHead(200,{'Content-Type':file[1]+'; charset=utf-8'}).end(readFileSync(new URL(file[0],import.meta.url)))
     }
 
-    if(req.method!=='POST'||!origins.includes(req.headers.origin)||req.headers['content-type']!=='application/json')return res.writeHead(403).end()
+    if(req.method!=='POST'||!isAllowedOrigin(req.headers.origin)||req.headers['content-type']!=='application/json')return res.writeHead(403).end()
     if(training&&!['/case/draft','/case/record','/case/evaluate','/case/redraft','/case/option','/decision/mark','/decision/apply-followup','/recall','/settings','/theme/import'].includes(path))return res.writeHead(404).end()
     const db=training?practice:example?sandbox:(repoMgr.deskForRepo(reqRepo)||repoMgr.activeDesk())
     if(!db)throw Error('Open the example before saving.')
