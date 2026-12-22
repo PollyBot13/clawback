@@ -1,6 +1,6 @@
 {
   "name": "clawback",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "One maintainer decision across many GitHub issues and competing PRs — OpenClaw agent template and local Decision Desk.",
   "license": "MIT",
   "keywords": [

@@ -264,22 +264,25 @@ function settings(){
 
   const verifyCard=el(main,'section',null,'panel narrow verify-prompt-box')
   verifyCard.id='verification-settings'
-  el(verifyCard,'h2','Verification & OpenShell sandbox')
-  el(verifyCard,'p','Configure how OpenClaw runs Verify against main. Point Verification agent at an NVIDIA OpenShell-sandboxed agent (e.g. clawback-verify) to isolate untrusted PR tests and block unauthorized network/GitHub writes.','note')
+  el(verifyCard,'h2','OpenClaw agents & verification sandbox')
+  el(verifyCard,'p','Choose which OpenClaw agent owns review/PR handoff chats (defaults to clawback when installed from the Agent Template, otherwise main) and optionally route Verify against main to an NVIDIA OpenShell-sandboxed agent (e.g. clawback-verify).','note')
+  const rAgent=field(verifyCard,'Review & PR chat agent (optional)',sCfg.reviewAgent||'',null)
+  rAgent.placeholder='e.g. clawback (leave blank for '+String(sCfg.defaultReviewAgent||'main')+')'
   const vAgent=field(verifyCard,'Verification agent (optional)',sCfg.verificationAgent||'',null)
   vAgent.placeholder='e.g. clawback-verify (leave blank for '+String(sCfg.defaultVerifyAgent||'main')+')'
   const vPrompt=field(verifyCard,'Prompt for Verify against main',sCfg.verificationPrompt||sCfg.defaultVerificationPrompt||'',null,'textarea')
   vPrompt.rows=4
   const describeVerifyState=cfg=>{
-    const agentPart=cfg.verificationAgent?('Agent: '+cfg.verificationAgent):('Agent: '+(cfg.defaultVerifyAgent||'main')+' (default)')
+    const reviewPart=cfg.reviewAgent?('Review: '+cfg.reviewAgent):('Review: '+(cfg.defaultReviewAgent||'main')+' (auto)')
+    const agentPart=cfg.verificationAgent?('Verify: '+cfg.verificationAgent):('Verify: '+(cfg.defaultVerifyAgent||'main')+' (default)')
     const promptPart=cfg.verificationPrompt?'Custom prompt':'Default prompt'
-    return agentPart+' · '+promptPart
+    return reviewPart+' · '+agentPart+' · '+promptPart
   }
   const vStatus=el(verifyCard,'p',describeVerifyState(sCfg),'note')
   const vActs=el(verifyCard,'div',null,'verify-prompt-actions')
   button(vActs,'Save verification settings',async()=>{
     try{
-      const updated=await request('/settings',{verificationAgent:vAgent.value.trim(),verificationPrompt:vPrompt.value.trim()})
+      const updated=await request('/settings',{reviewAgent:rAgent.value.trim(),verificationAgent:vAgent.value.trim(),verificationPrompt:vPrompt.value.trim()})
       state.settings=updated
       vStatus.textContent=describeVerifyState(updated)
       notice.textContent='Verification settings saved.'
@@ -296,8 +299,9 @@ function settings(){
   }
   button(vActs,'Reset to default',async()=>{
     try{
-      const updated=await request('/settings',{verificationAgent:'',verificationPrompt:''})
+      const updated=await request('/settings',{reviewAgent:'',verificationAgent:'',verificationPrompt:''})
       state.settings=updated
+      rAgent.value=''
       vAgent.value=''
       vPrompt.value=updated.defaultVerificationPrompt||''
       vStatus.textContent=describeVerifyState(updated)

@@ -1,5 +1,5 @@
 import {caseBook,membership} from './cases.js'
-import {defaultModel,defaultReviewAgent,defaultVerifyAgent,discoverModels as discoverOpenClawModels,normalizeModelRef,runVerifyTurn,seedReviewSession} from './consult.js'
+import {defaultModel,defaultReviewAgent,defaultVerifyAgent,discoverModels as discoverOpenClawModels,normalizeModelRef,resolveDefaultReviewAgent,runVerifyTurn,seedReviewSession} from './consult.js'
 import {buildCustomThemeCss,importTweakcnTheme} from './custom-theme.js'
 import {adviseCase,adviseThread,draftGroupSplit,draftSplit,draftThread as draftSingleThread,filterExpandedCluster,fingerprint} from './deliberation.js'
 import {executeGroupSplitScope,executeSingleThread,executeSplitScope,markSingleThread,reopenSingleThread,replySingleThread,syncFollowUpReplies} from './execute.js'
@@ -171,6 +171,13 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     if(isTrainingMode())return null
     return activeWriter
   }
+  function activeReviewAgent(){
+    return readSetting('reviewAgent','')||resolveDefaultReviewAgent()
+  }
+  function activeVerifyAgent(){
+    const envVerify=typeof process.env.CLAWBACK_VERIFY_AGENT==='string'?process.env.CLAWBACK_VERIFY_AGENT.trim():''
+    return readSetting('verificationAgent','')||envVerify||activeReviewAgent()
+  }
   function getSettings(){
     const customTheme=readSetting('customTheme',null)
     const savedTheme=readSetting('theme','claw')
@@ -183,15 +190,20 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const dryRun=isTrainingMode()
     const model=readSetting('inferenceModel','')
     const verificationPrompt=readSetting('verificationPrompt','')
+    const reviewAgent=readSetting('reviewAgent','')
+    const effectiveDefaultReview=resolveDefaultReviewAgent()
     const verificationAgent=readSetting('verificationAgent','')
+    const effectiveDefaultVerify=(typeof process.env.CLAWBACK_VERIFY_AGENT==='string'&&process.env.CLAWBACK_VERIFY_AGENT.trim())||reviewAgent||effectiveDefaultReview
     return {
       connectedRepo,
       dryRun,
       model,
+      reviewAgent,
+      defaultReviewAgent:effectiveDefaultReview,
       verificationPrompt,
       defaultVerificationPrompt:DEFAULT_VERIFICATION_PROMPT,
       verificationAgent,
-      defaultVerifyAgent,
+      defaultVerifyAgent:effectiveDefaultVerify,
       openshellVerifyPreset:OPENSHELL_VERIFY_PRESET,
       replySyncIntervalHours,
       lastReplySyncAt:readSetting('lastReplySyncAt',null),
@@ -233,13 +245,23 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       writeSetting('verificationPrompt',rawPrompt)
       logEvent({source:'database',action:rawPrompt?'Updated custom verification prompt':'Reset verification prompt to default',target:'settings',effect:'executed',status:'ok'})
     }
+    if(patch.reviewAgent!==undefined){
+      const rawReview=typeof patch.reviewAgent==='string'?patch.reviewAgent.trim():''
+      if(rawReview&&!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(rawReview)){
+        throw Error('Review chat agent id must use letters, digits, hyphens, or underscores (1–48 chars).')
+      }
+      writeSetting('reviewAgent',rawReview)
+      const fallbackReview=resolveDefaultReviewAgent()
+      logEvent({source:'database',action:rawReview?'Routed review & PR chats to agent '+rawReview:'Reset review & PR chat agent to default ('+fallbackReview+')',target:rawReview||fallbackReview,effect:'executed',status:'ok'})
+    }
     if(patch.verificationAgent!==undefined){
       const rawAgent=typeof patch.verificationAgent==='string'?patch.verificationAgent.trim():''
       if(rawAgent&&!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(rawAgent)){
         throw Error('Verification agent id must use letters, digits, hyphens, or underscores (1–48 chars).')
       }
       writeSetting('verificationAgent',rawAgent)
-      logEvent({source:'database',action:rawAgent?'Routed verification runs to agent '+rawAgent:'Reset verification agent to default ('+defaultVerifyAgent+')',target:rawAgent||defaultVerifyAgent,effect:'executed',status:'ok'})
+      const fallbackVerify=readSetting('reviewAgent','')||defaultVerifyAgent
+      logEvent({source:'database',action:rawAgent?'Routed verification runs to agent '+rawAgent:'Reset verification agent to default ('+fallbackVerify+')',target:rawAgent||fallbackVerify,effect:'executed',status:'ok'})
     }
     if(patch.replySyncIntervalHours!==undefined){
       const hours=Number(patch.replySyncIntervalHours)
@@ -1080,9 +1102,10 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const state=list()
     const targetId=kind==='thread'?String(input.key||''):String(input.id||'')
     if(!targetId)throw Error('Missing target case identifier.')
+    const reviewAgent=activeReviewAgent()
     const mapKey=kind+':'+targetId
     const savedMap=readSetting('reviewSessions',{})
-    if(savedMap[mapKey]?.sessionKey&&!input.refresh){
+    if(savedMap[mapKey]?.sessionKey&&savedMap[mapKey].sessionKey.startsWith('agent:'+reviewAgent+':')&&!input.refresh){
       const existing=savedMap[mapKey]
       const url=chatBase?chatBase+'?session='+encodeURIComponent(existing.sessionKey):''
       return {...existing,url,existing:true}
@@ -1136,9 +1159,12 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       ].filter(Boolean)
     }
     const slug=fingerprint([repo,kind,targetId]).slice(0,12)
-    const sessionKey='agent:'+defaultReviewAgent+':clawback-'+slug
+    const sessionKey='agent:'+reviewAgent+':clawback-'+slug
     const t0=Date.now()
-    const model=await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
+    const explicitSettingModel=readSetting('inferenceModel','')
+    const model=(reviewAgent!=='main'&&!explicitSettingModel&&!input?.model)
+      ?''
+      :await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
     const seeded=await seedFn({sessionKey,brief:lines.join('\n'),model,signal})
     const record={sessionKey:seeded.sessionKey,sessionId:seeded.sessionId||null,seededAt:seeded.seededAt||now()}
     writeSetting('reviewSessions',{...savedMap,[mapKey]:record})
@@ -1193,18 +1219,22 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
         'Steps: inspect current default branch, build one coherent PR covering the recorded scope, preserve contributor credit, and run verification. Do not push, open a PR, or close threads on GitHub until I confirm. Once published or merged, call clawback_link_pr (repo: "'+g.repo+'", decisionId: '+entry.id+', prRef: "<PR URL>") so Clawback Follow-up D-'+entry.id+' updates automatically.'
       ].filter(Boolean)
     }
+    const reviewAgent=activeReviewAgent()
     const suffix=kind==='thread'&&input?.decisionId?(':d'+input.decisionId):''
     const mapKey='pr:'+kind+':'+targetId+suffix
     const savedMap=readSetting('prSessions',{})
-    if(savedMap[mapKey]?.sessionKey&&!input.refresh){
+    if(savedMap[mapKey]?.sessionKey&&savedMap[mapKey].sessionKey.startsWith('agent:'+reviewAgent+':')&&!input.refresh){
       const existing=savedMap[mapKey]
       const url=chatBase?chatBase+'?session='+encodeURIComponent(existing.sessionKey):''
       return {...existing,url,existing:true}
     }
     const slug=fingerprint(['pr',repo,kind,targetId,suffix]).slice(0,12)
-    const sessionKey='agent:'+defaultReviewAgent+':clawback-pr-'+slug
+    const sessionKey='agent:'+reviewAgent+':clawback-pr-'+slug
     const t0=Date.now()
-    const model=await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
+    const explicitSettingModel=readSetting('inferenceModel','')
+    const model=(reviewAgent!=='main'&&!explicitSettingModel&&!input?.model)
+      ?''
+      :await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
     const seeded=await seedFn({sessionKey,brief:briefLines.join('\n'),model,signal})
     const record={sessionKey:seeded.sessionKey,sessionId:seeded.sessionId||null,seededAt:seeded.seededAt||now()}
     writeSetting('prSessions',{...savedMap,[mapKey]:record})
@@ -1257,19 +1287,19 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
         ga?.summary?'Current Clawback assessment: '+ga.summary:''
       ].filter(Boolean)
     }
+    const verifyAgent=activeVerifyAgent()
     const mapKey='verify:'+kind+':'+targetId
     const savedMap=readSetting('verifySessions',{})
-    if(savedMap[mapKey]?.sessionKey&&!input.refresh){
+    if(savedMap[mapKey]?.sessionKey&&savedMap[mapKey].sessionKey.startsWith('agent:'+verifyAgent+':')&&!input.refresh){
       const existing=savedMap[mapKey]
       const url=chatBase?chatBase+'?session='+encodeURIComponent(existing.sessionKey):''
       return {...existing,url,existing:true}
     }
     const slug=fingerprint(['verify',repo,kind,targetId]).slice(0,12)
-    const verifyAgent=readSetting('verificationAgent','')||defaultVerifyAgent
     const sessionKey='agent:'+verifyAgent+':clawback-verify-'+slug
     const t0=Date.now()
     const explicitSettingModel=readSetting('inferenceModel','')
-    const model=(verifyAgent!==defaultReviewAgent&&!explicitSettingModel&&!input?.model)
+    const model=(verifyAgent!==activeReviewAgent()&&!explicitSettingModel&&!input?.model)
       ?''
       :await resolveActiveModel(input?.model,{useMock:seedFn!==seedReviewSession,signal})
     const seeded=await seedFn({sessionKey,brief:briefLines.join('\n'),model,signal})
@@ -1344,15 +1374,16 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
 
     const mapKey='verify:'+kind+':'+targetId
     const slug=fingerprint(['verify',repo,kind,targetId]).slice(0,12)
-    const verifyAgent=readSetting('verificationAgent','')||defaultVerifyAgent
+    const reviewAgent=activeReviewAgent()
+    const verifyAgent=activeVerifyAgent()
     const sessionKey='agent:'+verifyAgent+':clawback-verify-'+slug
     const t0=Date.now()
     const explicitSettingModel=readSetting('inferenceModel','')
-    const verifyModel=(verifyAgent!==defaultReviewAgent&&!explicitSettingModel&&!input?.model)
+    const verifyModel=(verifyAgent!==reviewAgent&&!explicitSettingModel&&!input?.model)
       ?''
       :await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
     const adviceModel=await resolveActiveModel(input?.model,{useMock:verifyFn!==runVerifyTurn,signal})
-    progress('Running OpenClaw verification against '+(mainCheck?.defaultBranch||'main')+(verifyAgent!==defaultReviewAgent?' via '+verifyAgent:''))
+    progress('Running OpenClaw verification against '+(mainCheck?.defaultBranch||'main')+(verifyAgent!==reviewAgent?' via '+verifyAgent:''))
     const verified=await verifyFn({sessionKey,brief:briefLines.join('\n'),model:verifyModel,signal})
     const elapsedSec=Math.max(20,Math.ceil((Date.now()-t0)/1000)+15)
     const sandbox=(verifyFn===runVerifyTurn||collectSandbox!==collectOpenShellTelemetry)

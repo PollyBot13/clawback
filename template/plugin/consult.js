@@ -1,4 +1,7 @@
 import {spawn} from 'node:child_process'
+import {existsSync,readFileSync} from 'node:fs'
+import {homedir} from 'node:os'
+import {join} from 'node:path'
 
 const MODEL_REF_RE=/^[a-z0-9][a-z0-9._-]{0,48}\/[a-z0-9][a-z0-9._:/-]{0,160}$/i
 const LEGACY_OLLAMA_RE=/^[a-z0-9][a-z0-9._:-]{0,120}$/i
@@ -21,8 +24,29 @@ const PROVIDER_LABELS={
 }
 
 export const AUTO_MODEL=''
-export const defaultReviewAgent=process.env.CLAWBACK_REVIEW_AGENT||'main'
-export const defaultVerifyAgent=process.env.CLAWBACK_VERIFY_AGENT||defaultReviewAgent
+
+export function detectInstalledAgent(agentId='clawback',{env=process.env,configPath}={}){
+  try{
+    const stateDir=env?.OPENCLAW_STATE_DIR||join(homedir(),'.openclaw')
+    const cfgPath=configPath||env?.OPENCLAW_CONFIG_PATH||join(stateDir,'openclaw.json')
+    if(!existsSync(cfgPath))return false
+    const cfg=JSON.parse(readFileSync(cfgPath,'utf8'))
+    if(cfg?.agents?.entries&&Object.prototype.hasOwnProperty.call(cfg.agents.entries,agentId))return true
+    if(Array.isArray(cfg?.agents?.list)&&cfg.agents.list.some(a=>a?.id===agentId))return true
+    return false
+  }catch{
+    return false
+  }
+}
+
+export function resolveDefaultReviewAgent({env=process.env,configPath}={}){
+  const explicit=typeof env?.CLAWBACK_REVIEW_AGENT==='string'?env.CLAWBACK_REVIEW_AGENT.trim():''
+  if(explicit)return explicit
+  return detectInstalledAgent('clawback',{env,configPath})?'clawback':'main'
+}
+
+export const defaultReviewAgent=resolveDefaultReviewAgent()
+export const defaultVerifyAgent=(typeof process.env.CLAWBACK_VERIFY_AGENT==='string'&&process.env.CLAWBACK_VERIFY_AGENT.trim())||defaultReviewAgent
 
 export function normalizeModelRef(raw,{allowBareLegacy=false}={}){
   if(raw===undefined||raw===null)return AUTO_MODEL

@@ -165,10 +165,11 @@ export async function createRepoManager(dataDir,{actor,privateRepo=null,adapters
     })
   }
 
-  // Shared UI preferences (theme & AI model) stay consistent across connected repos.
+  // Shared UI preferences (theme, AI model & review agent) stay consistent across connected repos.
   function syncSharedSetting(patch,sourceDesk){
     const shared={}
     if(patch.model!==undefined)shared.model=patch.model
+    if(patch.reviewAgent!==undefined)shared.reviewAgent=patch.reviewAgent
     if(patch.theme!==undefined)shared.theme=patch.theme
     if(patch.themeMode!==undefined)shared.themeMode=patch.themeMode
     if(patch.clearCustomTheme)shared.clearCustomTheme=true

@@ -1939,3 +1939,56 @@ test('v1.0 GitHub hardening: compact /compare/?per_page=1, rate-limit classifica
   })
   assert.equal(disc.stats.rateLimited,true)
 })
+
+test('v1.0.1 agent template routing: auto-detects installed clawback agent, persists reviewAgent setting, and routes review + PR chats cleanly',async t=>{
+  const {detectInstalledAgent,resolveDefaultReviewAgent}=await import('./template/plugin/consult.js')
+  const {writeFileSync}=await import('node:fs')
+  const tmp=mkdtempSync(join(tmpdir(),'clawback-agent-detect-'))
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}))
+
+  const cfgNoAgent=join(tmp,'no-clawback.json')
+  writeFileSync(cfgNoAgent,JSON.stringify({agents:{entries:{main:{name:'Main'}}}}))
+  assert.equal(detectInstalledAgent('clawback',{configPath:cfgNoAgent}),false)
+  assert.equal(resolveDefaultReviewAgent({env:{},configPath:cfgNoAgent}),'main')
+
+  const cfgWithAgent=join(tmp,'with-clawback.json')
+  writeFileSync(cfgWithAgent,JSON.stringify({agents:{entries:{main:{name:'Main'},clawback:{name:'Clawback'}}}}))
+  assert.equal(detectInstalledAgent('clawback',{configPath:cfgWithAgent}),true)
+  assert.equal(resolveDefaultReviewAgent({env:{},configPath:cfgWithAgent}),'clawback')
+  assert.equal(resolveDefaultReviewAgent({env:{CLAWBACK_REVIEW_AGENT:'custom-triage'},configPath:cfgWithAgent}),'custom-triage')
+
+  const dir=mkdtempSync(join(tmpdir(),'clawback-review-agent-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const feed=makeFeed()
+  const db=desk(dir,{adapters:{reader:feed.reader,writer:async()=>({ok:true})},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:2,includePRs:true})
+
+  assert.throws(()=>db.updateSettings({reviewAgent:'bad agent!'}),/letters, digits/)
+  const savedCfg=db.updateSettings({reviewAgent:'clawback'})
+  assert.equal(savedCfg.reviewAgent,'clawback')
+  assert.equal(savedCfg.defaultVerifyAgent,'clawback','Verify agent inherits reviewAgent when verificationAgent is unset')
+
+  const row=db.list().inbox[0]
+  const seenKeys=[]
+  const r1=await db.openReviewChat({kind:'thread',key:row.packet.key},{
+    seedFn:async({sessionKey})=>{seenKeys.push(sessionKey);return {sessionKey,sessionId:'rev-1',seededAt:'2026-12-22T12:00:00Z'}},
+    chatBase:'https://example.ts.net:8444/chat'
+  })
+  assert.match(r1.sessionKey,/^agent:clawback:clawback-/)
+
+  const p1=await db.openPrSession({kind:'thread',key:row.packet.key},{
+    seedFn:async({sessionKey})=>{seenKeys.push(sessionKey);return {sessionKey,sessionId:'pr-1',seededAt:'2026-12-22T12:00:00Z'}},
+    chatBase:'https://example.ts.net:8444/chat'
+  })
+  assert.match(p1.sessionKey,/^agent:clawback:clawback-pr-/)
+
+  // Changing reviewAgent re-seeds under the new agent instead of silently reusing the old agent session
+  db.updateSettings({reviewAgent:'triage-team'})
+  const r2=await db.openReviewChat({kind:'thread',key:row.packet.key},{
+    seedFn:async({sessionKey})=>{seenKeys.push(sessionKey);return {sessionKey,sessionId:'rev-2',seededAt:'2026-12-22T12:01:00Z'}},
+    chatBase:'https://example.ts.net:8444/chat'
+  })
+  assert.match(r2.sessionKey,/^agent:triage-team:clawback-/)
+  assert.equal(seenKeys.length,3)
+})
