@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process'
 import {orders,actions} from './queue.js'
-import {probeReadiness,resolveDefaultDataDir,startPortalServer} from './portal-server.js'
+import {ensurePortalToken,probeReadiness,readPortalToken,resolveDefaultDataDir,startPortalServer} from './portal-server.js'
 import {createRepoManager} from './repos.js'
 
 const string={type:'string'}
@@ -17,9 +17,10 @@ function openBrowserUrl(url){
   }
 }
 
-async function fetchLiveReadiness(port){
+async function fetchLiveReadiness(port,authToken=''){
   try{
-    const res=await fetch('http://127.0.0.1:'+port+'/readiness',{signal:AbortSignal.timeout(2500)})
+    const headers=authToken?{Authorization:'Bearer '+authToken}:undefined
+    const res=await fetch('http://127.0.0.1:'+port+'/readiness',{headers,signal:AbortSignal.timeout(2500)})
     if(!res.ok)return null
     return await res.json()
   }catch{
@@ -61,12 +62,13 @@ export default {
 
       const runStatus=async(opts={})=>{
         const port=resolvePortalPort(opts.port)
-        const live=await fetchLiveReadiness(port)
+        const dir=resolveDataDir()
+        const token=readPortalToken(dir)||process.env.CLAWBACK_PORTAL_TOKEN||''
+        const live=await fetchLiveReadiness(port,token)
         if(live){
           console.log(formatReadinessLines(live,{running:true}))
           return
         }
-        const dir=resolveDataDir()
         const mgr=await createRepoManager(dir)
         try{
           const ready=await probeReadiness({
@@ -111,10 +113,11 @@ export default {
           })
           console.log('Clawback Decision Desk listening on '+handle.url)
           console.log('Data directory: '+handle.dir)
+          console.log('Sign in via `openclaw clawback open` or `openclaw clawback token`.')
           if(opts.repo)console.log('Pinned repository: '+opts.repo+(opts.write?' (LIVE writes enabled)':' (Dry run mode)'))
-          const live=await fetchLiveReadiness(handle.port)
+          const live=await fetchLiveReadiness(handle.port,handle.authToken)
           if(live)console.log(formatReadinessLines(live,{running:true}))
-          if(opts.open)openBrowserUrl(handle.url)
+          if(opts.open)openBrowserUrl(handle.authUrl)
           await new Promise(resolve=>{
             const stop=async()=>{
               await handle.close()
@@ -126,20 +129,35 @@ export default {
         })
 
       cmd.command('open')
-        .description('Open the running Clawback Decision Desk in your browser')
+        .description('Open the running Clawback Decision Desk in your browser with automatic local authentication')
         .option('-p, --port <port>','Portal port (default: 4318)')
         .action(async opts=>{
           const port=resolvePortalPort(opts.port)
-          const url='http://127.0.0.1:'+port+'/'
-          const live=await fetchLiveReadiness(port)
+          const dir=resolveDataDir()
+          const token=readPortalToken(dir)||process.env.CLAWBACK_PORTAL_TOKEN||''
+          const baseUrl='http://127.0.0.1:'+port+'/'
+          const live=await fetchLiveReadiness(port,token)
           if(!live){
-            console.error('Clawback portal is not listening on '+url)
+            console.error('Clawback portal is not listening on '+baseUrl)
             console.error('Run `openclaw clawback start --open` or start the OpenClaw Gateway.')
             process.exitCode=1
             return
           }
-          const opened=openBrowserUrl(url)
-          console.log((opened?'Opened ':'Open ')+url)
+          const launchUrl=token?(baseUrl+'#token='+token):baseUrl
+          const opened=openBrowserUrl(launchUrl)
+          console.log((opened?'Opened ':'Open ')+baseUrl+(token?' (authenticated session)':' (run `openclaw clawback token` to sign in)'))
+        })
+
+      cmd.command('token')
+        .description('Print the local Clawback Portal authentication token (mode 0600) or authenticated URL')
+        .option('-p, --port <port>','Portal port (default: 4318)')
+        .option('--url','Print the full authenticated browser URL (#token=...)')
+        .action(async opts=>{
+          const port=resolvePortalPort(opts.port)
+          const dir=resolveDataDir()
+          const token=ensurePortalToken({dir,env:process.env})
+          if(opts.url)console.log('http://127.0.0.1:'+port+'/#token='+token)
+          else console.log(token)
         })
     },{
       descriptors:[{

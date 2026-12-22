@@ -1,9 +1,11 @@
-import {button,details,el,field,link,notice,renderThreadBadge,request,stamp,turn} from './view.js'
+import {button,details,el,field,getCsrfToken,link,notice,renderThreadBadge,request,routePrefix,stamp,turn} from './view.js'
 import {refreshJobs,startBackgroundJob} from './jobs-ui.js'
 
 async function stream(path,input,signal,onUpdate){
-  const prefix=['/example/','/practice/'].includes(location.pathname)?location.pathname.slice(0,-1):''
-  const response=await fetch(prefix+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input),signal})
+  const prefix=routePrefix()
+  const csrf=getCsrfToken()
+  const headers={'Content-Type':'application/json',...(csrf?{'X-Clawback-Csrf':csrf}:{})}
+  const response=await fetch(prefix+path,{method:'POST',credentials:'same-origin',headers,body:JSON.stringify(input),signal})
   if(!response.ok)throw Error(response.status===409?await response.text():'Reconnect to the desk to prepare a decision.')
   const reader=response.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer=''

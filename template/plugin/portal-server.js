@@ -1,5 +1,6 @@
 import {spawn} from 'node:child_process'
-import {existsSync,readFileSync} from 'node:fs'
+import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto'
+import {chmodSync,existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import {createServer} from 'node:http'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
@@ -8,6 +9,68 @@ import {createJobManager} from './jobs.js'
 import {privateReader,privateWriter} from './private.js'
 import {desk} from './queue.js'
 import {createRepoManager} from './repos.js'
+
+const PORTAL_TOKEN_FILE='portal-token'
+const SESSION_COOKIE_NAME='clawback_sid'
+const TOKEN_RE=/^[a-f0-9]{32,128}$/i
+
+function safeEqualText(a,b){
+  const sa=String(a||'')
+  const sb=String(b||'')
+  if(!sa||!sb)return false
+  const ba=Buffer.from(sa,'utf8')
+  const bb=Buffer.from(sb,'utf8')
+  if(ba.length!==bb.length)return false
+  return timingSafeEqual(ba,bb)
+}
+
+export function readPortalToken(dir){
+  try{
+    const p=join(dir,PORTAL_TOKEN_FILE)
+    if(!existsSync(p))return ''
+    const raw=readFileSync(p,'utf8').trim()
+    return TOKEN_RE.test(raw)?raw:''
+  }catch{
+    return ''
+  }
+}
+
+export function ensurePortalToken({explicitToken='',dir='',env=process.env}={}){
+  const override=String(explicitToken||env?.CLAWBACK_PORTAL_TOKEN||'').trim()
+  if(override){
+    if(override.length<24)throw Error('Portal auth token must be at least 24 characters.')
+    return override
+  }
+  if(dir){
+    const existing=readPortalToken(dir)
+    if(existing)return existing
+    mkdirSync(dir,{recursive:true,mode:0o700})
+    const generated=randomBytes(32).toString('hex')
+    const tokenPath=join(dir,PORTAL_TOKEN_FILE)
+    writeFileSync(tokenPath,generated+'\n',{encoding:'utf8',mode:0o600})
+    try{chmodSync(tokenPath,0o600)}catch{}
+    return generated
+  }
+  return randomBytes(32).toString('hex')
+}
+
+function parseCookies(header){
+  const out={}
+  for(const part of String(header||'').split(';')){
+    const eq=part.indexOf('=')
+    if(eq<=0)continue
+    const k=part.slice(0,eq).trim()
+    const v=part.slice(eq+1).trim()
+    if(k&&v)out[k]=v
+  }
+  return out
+}
+
+function extractBearer(authHeader){
+  const raw=String(authHeader||'').trim()
+  const m=raw.match(/^Bearer\s+([^\s]+)$/i)
+  return m?m[1]:''
+}
 
 export function resolveDefaultDataDir({explicitDir='',env=process.env,cwd=process.cwd(),stateDir=''}={}){
   const explicit=String(explicitDir||'').trim()
@@ -169,39 +232,76 @@ export async function startPortalServer(opts={}){
 
   const explicitPublicRaw=opts.publicUrl!==undefined?String(opts.publicUrl||'').trim():String(env.PUBLIC_URL||'').trim()
   const publicUrl=explicitPublicRaw?new URL(explicitPublicRaw):null
-  // Combine explicit PUBLIC_URL with trusted OpenClaw Control UI allowedOrigins so Tailscale Portals work without manual env vars.
+  const extraOriginsRaw=Array.isArray(opts.allowedOrigins)
+    ?opts.allowedOrigins
+    :String(env.CLAWBACK_ALLOWED_ORIGINS||'').split(',').map(s=>s.trim()).filter(Boolean)
+  // Compare complete normalized origins including exact ports (no wildcard-port matching).
   const trustedOrigins=[]
   const seenOriginKeys=new Set()
   const pushTrusted=u=>{
     if(!u)return
-    const k=u.protocol+'//'+u.hostname.toLowerCase()
+    let parsed=u
+    if(typeof parsed==='string'){
+      try{parsed=new URL(parsed)}catch{return}
+    }
+    if((parsed.protocol!=='https:'&&parsed.protocol!=='http:')||parsed.username||parsed.password)return
+    const k=parsed.origin.toLowerCase()
     if(seenOriginKeys.has(k))return
     seenOriginKeys.add(k)
-    trustedOrigins.push(u)
+    trustedOrigins.push(parsed)
   }
   pushTrusted(publicUrl)
+  for(const raw of extraOriginsRaw)pushTrusted(raw)
   for(const u of gwMeta.allowedOrigins)pushTrusted(u)
 
-  const hosts=new Set(['127.0.0.1:'+port,'localhost:'+port,...(publicUrl?[publicUrl.host]:[])])
+  const allowedHosts=new Set(['127.0.0.1:'+port,'localhost:'+port,...trustedOrigins.map(u=>u.host.toLowerCase())])
+  const allowedOriginSet=new Set([...[...localOrigins].map(o=>o.toLowerCase()),...trustedOrigins.map(u=>u.origin.toLowerCase())])
   function isAllowedHost(rawHost){
     if(!rawHost)return false
-    if(hosts.has(rawHost))return true
-    const hostOnly=String(rawHost).replace(/:\d+$/,'').toLowerCase()
-    return trustedOrigins.some(u=>u.hostname.toLowerCase()===hostOnly)
+    return allowedHosts.has(String(rawHost).trim().toLowerCase())
   }
   function isAllowedOrigin(rawOrigin){
     if(!rawOrigin)return false
-    if(localOrigins.has(rawOrigin))return true
     try{
-      const parsed=new URL(rawOrigin)
-      return trustedOrigins.some(u=>parsed.protocol===u.protocol&&parsed.hostname.toLowerCase()===u.hostname.toLowerCase())
+      const parsed=new URL(String(rawOrigin).trim())
+      return allowedOriginSet.has(parsed.origin.toLowerCase())
     }catch{
       return false
     }
   }
-  const frameAncestors=["'self'",...trustedOrigins.map(u=>u.protocol+'//'+u.hostname+':*')].join(' ')
+  const frameAncestors=["'self'",...trustedOrigins.map(u=>u.origin)].join(' ')
 
   const dir=resolveDefaultDataDir({explicitDir:opts.dir,env,stateDir:opts.stateDir})
+  const authToken=ensurePortalToken({explicitToken:opts.authToken,dir,env})
+  const sessionSecret=randomBytes(32)
+  const csrfSecret=randomBytes(32)
+  const signSession=sid=>createHmac('sha256',sessionSecret).update(sid).digest('hex')
+  const deriveCsrf=sid=>createHmac('sha256',csrfSecret).update(sid).digest('hex')
+  const verifySessionCookie=req=>{
+    const raw=parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]||''
+    const dot=raw.indexOf('.')
+    if(dot<=0)return null
+    const sid=raw.slice(0,dot)
+    const sig=raw.slice(dot+1)
+    if(!/^[a-f0-9]{32,96}$/i.test(sid))return null
+    if(!safeEqualText(sig,signSession(sid)))return null
+    return {kind:'session',sid,csrf:deriveCsrf(sid)}
+  }
+  const authenticateRequest=req=>{
+    const bearer=extractBearer(req.headers.authorization)
+    if(bearer&&safeEqualText(bearer,authToken))return {kind:'bearer',sid:null,csrf:null}
+    return verifySessionCookie(req)
+  }
+  const authorizeWriteRequest=req=>{
+    const auth=authenticateRequest(req)
+    if(!auth)return {ok:false,status:401,error:'Authentication required. Sign in with your Clawback Portal token.'}
+    if(auth.kind==='bearer')return {ok:true,auth}
+    const suppliedCsrf=String(req.headers['x-clawback-csrf']||'').trim()
+    if(!safeEqualText(suppliedCsrf,auth.csrf)){
+      return {ok:false,status:403,error:'Missing or invalid CSRF token. Reload Clawback to refresh your session.'}
+    }
+    return {ok:true,auth}
+  }
   const privateRepo=opts.privateRepo!==undefined?opts.privateRepo:env.CLAWBACK_PRIVATE_REPO
   const sandboxWriteEnabled=opts.sandboxWrite!==undefined?Boolean(opts.sandboxWrite):env.CLAWBACK_SANDBOX_WRITE==='1'
   const controlRaw=opts.controlUrl!==undefined&&String(opts.controlUrl||'').trim()
@@ -280,6 +380,9 @@ export async function startPortalServer(opts={}){
     }
 
     if(kind==='advise'){
+      if(input&&Object.prototype.hasOwnProperty.call(input,'sandbox')){
+        throw Error('Client advice requests cannot supply sandbox enforcement evidence.')
+      }
       const targetKind=input?.targetKind==='thread'?'thread':'group'
       if(targetKind==='group'){
         const g=state.groups.find(x=>x.id===input?.id)
@@ -388,6 +491,39 @@ export async function startPortalServer(opts={}){
 
     try{
       if(req.method==='GET'){
+        // Public minimal liveness check (exposes no repository, config, path, or user data)
+        if(path==='/health')return send({ok:true})
+        // Auth handshake status check (exposes only boolean authentication state + CSRF token for an already-authenticated session)
+        if(path==='/auth/status'){
+          const auth=authenticateRequest(req)
+          if(!auth)return send({authenticated:false})
+          return send({authenticated:true,csrf:auth.csrf||null})
+        }
+        if(path.startsWith('/guide/')){
+          const imgName=path.slice('/guide/'.length)
+          if(!GUIDE_IMAGES.has(imgName))return res.writeHead(404).end()
+          return res.writeHead(200,{'Content-Type':'image/png'}).end(readFileSync(new URL('guide/'+imgName,import.meta.url)))
+        }
+        if(path==='/custom-theme.css'){
+          const auth=authenticateRequest(req)
+          if(!auth)return res.writeHead(200,{'Content-Type':'text/css; charset=utf-8'}).end('')
+          const db=activeDb()
+          return res.writeHead(200,{'Content-Type':'text/css; charset=utf-8'}).end(db.customThemeCss())
+        }
+        const file=STATIC_FILES.get(path)
+        if(file){
+          return res.writeHead(200,{'Content-Type':file[1]+'; charset=utf-8'}).end(readFileSync(new URL(file[0],import.meta.url)))
+        }
+
+        // Application-layer authentication gate on EVERY sensitive GET endpoint.
+        const auth=authenticateRequest(req)
+        if(!auth){
+          return res.writeHead(401,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Authentication required. Sign in with your Clawback Portal token.'}))
+        }
+        if(repoMgr.pinned&&reqRepo&&reqRepo.toLowerCase()!==String(privateRepo||'').toLowerCase()){
+          return res.writeHead(403,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Repository access is pinned to '+privateRepo+'.'}))
+        }
+
         if(path==='/queue'){
           const db=activeDb()
           if(training)return send({...db.list(),privateRepo})
@@ -452,21 +588,44 @@ export async function startPortalServer(opts={}){
           const db=activeDb()
           return send(await db.getModels({refresh:params.get('refresh')==='1'}))
         }
-        if(path==='/custom-theme.css'){
-          const db=activeDb()
-          return res.writeHead(200,{'Content-Type':'text/css; charset=utf-8'}).end(db.customThemeCss())
-        }
-        if(path.startsWith('/guide/')){
-          const imgName=path.slice('/guide/'.length)
-          if(!GUIDE_IMAGES.has(imgName))return res.writeHead(404).end()
-          return res.writeHead(200,{'Content-Type':'image/png'}).end(readFileSync(new URL('guide/'+imgName,import.meta.url)))
-        }
-        const file=STATIC_FILES.get(path)
-        if(!file)return res.writeHead(404).end()
-        return res.writeHead(200,{'Content-Type':file[1]+'; charset=utf-8'}).end(readFileSync(new URL(file[0],import.meta.url)))
+        return res.writeHead(404).end()
       }
 
       if(req.method!=='POST'||!isAllowedOrigin(req.headers.origin)||req.headers['content-type']!=='application/json')return res.writeHead(403).end()
+
+      // Session sign-in / sign-out endpoints (validate portal auth token with constant-time comparison).
+      if(path==='/auth/session'){
+        let authRaw=''
+        req.setEncoding('utf8')
+        for await(const chunk of req){authRaw+=chunk;if(authRaw.length>4096)return res.writeHead(413).end()}
+        let parsedBody={}
+        try{parsedBody=authRaw?JSON.parse(authRaw):{}}catch{return res.writeHead(400).end()}
+        const supplied=String(parsedBody?.token||extractBearer(req.headers.authorization)||'').trim()
+        if(!safeEqualText(supplied,authToken)){
+          return res.writeHead(401,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Invalid Clawback Portal token.'}))
+        }
+        const sid=randomBytes(24).toString('hex')
+        const sig=signSession(sid)
+        const csrf=deriveCsrf(sid)
+        const isHttps=String(req.headers.origin||'').startsWith('https://')
+        const cookie=SESSION_COOKIE_NAME+'='+sid+'.'+sig+'; HttpOnly; SameSite=Strict; Path=/'+(isHttps?'; Secure':'')
+        res.setHeader('Set-Cookie',cookie)
+        return send({ok:true,authenticated:true,csrf})
+      }
+      if(path==='/auth/logout'){
+        const isHttps=String(req.headers.origin||'').startsWith('https://')
+        res.setHeader('Set-Cookie',SESSION_COOKIE_NAME+'=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'+(isHttps?'; Secure':''))
+        return send({ok:true,authenticated:false})
+      }
+
+      // Enforce application-layer authentication + CSRF protection on EVERY privileged POST endpoint.
+      const authGate=authorizeWriteRequest(req)
+      if(!authGate.ok){
+        return res.writeHead(authGate.status,{'Content-Type':'application/json'}).end(JSON.stringify({error:authGate.error}))
+      }
+      if(repoMgr.pinned&&reqRepo&&reqRepo.toLowerCase()!==String(privateRepo||'').toLowerCase()){
+        return res.writeHead(403,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Repository access is pinned to '+privateRepo+'.'}))
+      }
       if(training&&!['/case/draft','/case/record','/case/evaluate','/case/redraft','/case/option','/decision/mark','/decision/apply-followup','/recall','/settings','/theme/import'].includes(path))return res.writeHead(404).end()
       const db=training?practice:example?sandbox:(repoMgr.deskForRepo(reqRepo)||repoMgr.activeDesk())
       if(!db)throw Error('Open the example before saving.')
@@ -475,6 +634,13 @@ export async function startPortalServer(opts={}){
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>budget)throw Error('Too large')}
       const input=JSON.parse(raw)
+
+      if((path==='/thread/advise'||path==='/case/advise'||path==='/jobs/run')&&input&&Object.prototype.hasOwnProperty.call(input,'sandbox')){
+        return res.writeHead(400,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Client requests cannot supply sandbox enforcement evidence.'}))
+      }
+      if(repoMgr.pinned&&['/repos/add','/repos/switch','/repos/remove'].includes(path)){
+        return res.writeHead(403,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Repository switching is disabled in pinned mode.'}))
+      }
 
       if(path==='/jobs/dismiss'){
         if(input?.clearDone)return send({cleared:jobs.clearDone(),jobs:jobs.list()})
@@ -664,5 +830,5 @@ export async function startPortalServer(opts={}){
     repoMgr.close()
   }
 
-  return {server,port,url:local,dir,close}
+  return {server,port,url:local,authUrl:local+'/#token='+authToken,authToken,dir,close}
 }

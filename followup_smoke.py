@@ -12,12 +12,15 @@ def shot(page, name):
         shots.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(shots / f'{name}.png'), full_page=True)
 
+TEST_TOKEN = 'c1d2e3f4a5b60718293a4b5c6d7e8f90c1d2e3f4a5b60718'
+
 def start_server(port, env):
+    env = dict(env, CLAWBACK_PORTAL_TOKEN=env.get('CLAWBACK_PORTAL_TOKEN', TEST_TOKEN))
     proc = subprocess.Popen(['node', str(root / 'portal.js')], env=env)
     for _ in range(90):
         assert proc.poll() is None
         try:
-            urllib.request.urlopen(f'http://127.0.0.1:{port}/queue', timeout=1).close()
+            urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=1).close()
             return proc
         except OSError:
             time.sleep(0.1)
@@ -36,7 +39,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         p.on('pageerror', lambda e: errors.append(str(e)))
         p.set_default_timeout(6000)
 
-        p.goto('http://127.0.0.1:14384/example/#home')
+        p.goto('http://127.0.0.1:14384/example/#home&token=' + TEST_TOKEN)
         expect(p.locator('.decision footer .primary')).to_contain_text('Apply plan')
         # v15: Proposed messages live inline inside each impact row (no separate bottom wall, no duplicate Decision details!)
         expect(p.locator('.proposed-messages')).to_have_count(0)
@@ -147,7 +150,7 @@ if base_db.exists():
             p.on('pageerror', lambda e: errors.append(str(e)))
             p.set_default_timeout(15000)
 
-            p.goto('http://127.0.0.1:14385/#follow')
+            p.goto('http://127.0.0.1:14385/#follow&token=' + TEST_TOKEN)
             if p.locator('.card').filter(has_text='D-2').count():
                 p.locator('.card').filter(has_text='D-2').click()
                 expect(p).to_have_url('http://127.0.0.1:14385/#followup/2')
@@ -160,7 +163,7 @@ if base_db.exists():
                 req = urllib.request.Request(
                     'http://127.0.0.1:14385/decision/run',
                     data=json.dumps({'id': 2, 'dryRun': True}).encode(),
-                    headers={'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:14385'},
+                    headers={'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:14385', 'Authorization': 'Bearer ' + TEST_TOKEN},
                 )
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     dry = json.load(resp)
@@ -323,7 +326,7 @@ db.close()
         p.on('pageerror', lambda e: errors.append(str(e)))
         p.set_default_timeout(10000)
 
-        p.goto('http://127.0.0.1:14386/#home')
+        p.goto('http://127.0.0.1:14386/#home&token=' + TEST_TOKEN)
         # Single top-right LIVE mode box + popover
         expect(p.locator('.mode-box-live')).to_contain_text('LIVE · PollyBot13/clawback-sandbox')
         p.locator('.mode-box-live').click()
@@ -664,6 +667,18 @@ if (args[0] === 'models' && args[1] === 'status') {
   process.stdout.write(JSON.stringify({resolvedDefault: 'openai/gpt-6-luna'}))
   process.exit(0)
 }
+if (args[0] === 'sandbox' && args[1] === 'explain') {
+  const sIdx = args.indexOf('--session')
+  const sk = sIdx >= 0 ? args[sIdx + 1] : 'agent:main:clawback-verify-smoke'
+  const aid = (sk.match(/^agent:([^:]+):/) || [,'main'])[1]
+  process.stdout.write(JSON.stringify({
+    agentId: aid,
+    sessionKey: sk,
+    sandbox: {mode: 'all', scope: 'agent', backend: 'openshell', sessionIsSandboxed: true},
+    elevated: {enabled: false, allowedByConfig: false, alwaysAllowedByConfig: false}
+  }))
+  process.exit(0)
+}
 if (args[0] === 'agent') {
   process.stdout.write(JSON.stringify({
     status: 'ok',
@@ -689,6 +704,20 @@ if (args[0] === 'infer') {
 process.exit(1)
 """)
     fake_openclaw.chmod(0o755)
+    fake_openshell = fake_bin / 'openshell'
+    fake_openshell.write_text("""#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args[0] === 'sandbox' && args[1] === 'list') {
+  process.stdout.write('NAME CREATED PHASE\\noc-smoke-verify 2026-12-22 Ready\\n')
+  process.exit(0)
+}
+if (args[0] === 'logs') {
+  process.stdout.write('[1797928260.560] [sandbox] [OCSF ] [ocsf] CONFIG:LOADED [INFO] Acknowledged initial policy revision [hash:2826e2e6a2f8eeafcc3340e740de2da7]\\n[1797928261.100] [sandbox] [OCSF ] [ocsf] HTTP:GET [INFO] ALLOWED GET https://api.github.com/zen [policy:github_readonly_api engine:l7]\\n')
+  process.exit(0)
+}
+process.exit(1)
+""")
+    fake_openshell.chmod(0o755)
     env = dict(
         os.environ,
         PATH=f'{fake_bin}:{os.environ["PATH"]}',
@@ -705,7 +734,7 @@ process.exit(1)
         p.set_default_timeout(12000)
 
         # 1. Connect repo 1 (acme/alpha -> Dry run) & scan
-        p.goto('http://127.0.0.1:14387/#settings')
+        p.goto('http://127.0.0.1:14387/#settings&token=' + TEST_TOKEN)
         p.locator('#field-github-repo').fill('acme/alpha')
         p.get_by_role('button', name='Connect', exact=True).click()
         expect(p.locator('.mode-box-sim')).to_contain_text('Dry run · acme/alpha')

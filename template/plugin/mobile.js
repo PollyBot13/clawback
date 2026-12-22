@@ -11,7 +11,7 @@ import {recallDecisions} from './recall.js'
 import {getThemeSelection,initTheme,reloadCustomThemeCss,setThemeSelection,syncThemeFromServer} from './theme.js'
 import {renderWelcome} from './welcome.js'
 import {closeReasonNeedsRef,closeReasonToGithubState,closureReplyFor,formatCloseReason,leads,normalizeCloseRef,pending,protections,recommendedLead} from './workflow.js'
-import {advance,button,caseRoute,count,decisionRoute,details,el,field,heading,identity,link,main,notice,patchRoute,prChatButton,prSession,renderThreadBadge,request,reviewChatButton,stamp,threadLabel,turn} from './view.js'
+import {advance,authenticateWithToken,button,caseRoute,checkAuthStatus,count,decisionRoute,details,el,field,getCsrfToken,heading,identity,link,main,notice,patchRoute,prChatButton,prSession,renderThreadBadge,request,reviewChatButton,stamp,threadLabel,turn} from './view.js'
 
 initTheme()
 
@@ -278,19 +278,33 @@ function settings(){
   rAgent.placeholder='e.g. clawback (leave blank for '+String(sCfg.defaultReviewAgent||'main')+')'
   const vAgent=field(verifyCard,'Verification agent (optional)',sCfg.verificationAgent||'',null)
   vAgent.placeholder='e.g. clawback-verify (leave blank for '+String(sCfg.defaultVerifyAgent||'main')+')'
+  const sbName=field(verifyCard,'OpenShell sandbox name (optional)',sCfg.openshellSandbox||'',null)
+  sbName.placeholder='Leave blank to auto-bind the agent’s OpenClaw OpenShell sandbox'
+  const reqWrap=el(verifyCard,'label',null,'checkbox-row')
+  const reqCheck=el(reqWrap,'input')
+  reqCheck.type='checkbox'
+  reqCheck.checked=sCfg.requireOpenShell!==false
+  el(reqWrap,'span','Require verified NVIDIA OpenShell isolation before background verification (recommended; fails closed)')
   const vPrompt=field(verifyCard,'Prompt for Verify against main',sCfg.verificationPrompt||sCfg.defaultVerificationPrompt||'',null,'textarea')
   vPrompt.rows=4
   const describeVerifyState=cfg=>{
     const reviewPart=cfg.reviewAgent?('Review: '+cfg.reviewAgent):('Review: '+(cfg.defaultReviewAgent||'main')+' (auto)')
     const agentPart=cfg.verificationAgent?('Verify: '+cfg.verificationAgent):('Verify: '+(cfg.defaultVerifyAgent||'main')+' (default)')
+    const sbPart=cfg.requireOpenShell!==false?'OpenShell required (fail-closed)':'OpenShell optional'
     const promptPart=cfg.verificationPrompt?'Custom prompt':'Default prompt'
-    return reviewPart+' · '+agentPart+' · '+promptPart
+    return reviewPart+' · '+agentPart+' · '+sbPart+' · '+promptPart
   }
   const vStatus=el(verifyCard,'p',describeVerifyState(sCfg),'note')
   const vActs=el(verifyCard,'div',null,'verify-prompt-actions')
   button(vActs,'Save verification settings',async()=>{
     try{
-      const updated=await request('/settings',{reviewAgent:rAgent.value.trim(),verificationAgent:vAgent.value.trim(),verificationPrompt:vPrompt.value.trim()})
+      const updated=await request('/settings',{
+        reviewAgent:rAgent.value.trim(),
+        verificationAgent:vAgent.value.trim(),
+        openshellSandbox:sbName.value.trim(),
+        requireOpenShell:reqCheck.checked,
+        verificationPrompt:vPrompt.value.trim()
+      })
       state.settings=updated
       vStatus.textContent=describeVerifyState(updated)
       notice.textContent='Verification settings saved.'
@@ -301,16 +315,19 @@ function settings(){
   if(sCfg.openshellVerifyPreset){
     button(vActs,'Use OpenShell preset',()=>{
       if(!vAgent.value.trim())vAgent.value='clawback-verify'
+      reqCheck.checked=true
       vPrompt.value=sCfg.openshellVerifyPreset
       notice.textContent='Loaded OpenShell verification preset — click Save verification settings to apply.'
     },'inline-action')
   }
   button(vActs,'Reset to default',async()=>{
     try{
-      const updated=await request('/settings',{reviewAgent:'',verificationAgent:'',verificationPrompt:''})
+      const updated=await request('/settings',{reviewAgent:'',verificationAgent:'',openshellSandbox:'',requireOpenShell:true,verificationPrompt:''})
       state.settings=updated
       rAgent.value=''
       vAgent.value=''
+      sbName.value=''
+      reqCheck.checked=true
       vPrompt.value=updated.defaultVerificationPrompt||''
       vStatus.textContent=describeVerifyState(updated)
       notice.textContent='Verification settings reset to default.'
@@ -1197,8 +1214,113 @@ function loading(busy){
   else main.removeAttribute('aria-busy')
   notice.textContent=busy?'Loading…':''
 }
+let authReady=false
+let authInFlight=null
+
+function consumeHashToken(){
+  const rawHash=location.hash.slice(1)
+  if(!rawHash)return ''
+  const parts=rawHash.split('&')
+  let found=''
+  const kept=[]
+  for(const p of parts){
+    const m=p.match(/^(?:token|clawback_token)=([a-zA-Z0-9._-]{24,256})$/)
+    if(m&&!found)found=m[1]
+    else if(p)kept.push(p)
+  }
+  if(!found)return ''
+  const nextHash=kept.length?'#'+kept.join('&'):'#home'
+  try{history.replaceState(null,'',location.pathname+location.search+nextHash)}catch{location.hash=nextHash}
+  return found
+}
+
+function renderPortalSignIn(errorMsg=''){
+  loading(false)
+  main.replaceChildren()
+  const card=el(main,'section',null,'panel narrow auth-panel')
+  el(card,'h1','Sign in to Clawback')
+  const intro=el(card,'p',null,'note')
+  appendInlineMarkdown(intro,'Enter your local Clawback Portal token to start an authenticated session, or launch automatically with `openclaw clawback open`.')
+  const tokInput=field(card,'Portal token','',null)
+  tokInput.type='password'
+  tokInput.autocomplete='off'
+  tokInput.placeholder='Paste token from openclaw clawback token'
+  const msg=el(card,'p',errorMsg,'guard')
+  if(!errorMsg)msg.hidden=true
+  const submit=async()=>{
+    const val=tokInput.value.trim()
+    if(!val){msg.hidden=false;msg.textContent='Paste your Portal token first.';return}
+    msg.hidden=true
+    try{
+      await authenticateWithToken(val)
+      authReady=true
+      reloadCustomThemeCss()
+      refreshJobs()
+      await render(true)
+    }catch(err){
+      msg.hidden=false
+      msg.textContent=err.message||'Invalid Portal token.'
+    }
+  }
+  const acts=el(card,'div',null,'action-buttons auth-actions')
+  button(acts,'Unlock Decision Desk',submit,'primary')
+  tokInput.onkeydown=ev=>{if(ev.key==='Enter'){ev.preventDefault();submit()}}
+  const tip=el(card,'p',null,'note auth-tip')
+  appendInlineMarkdown(tip,'Tip: `openclaw clawback open` launches your browser already signed in (the `#token=` fragment is cleared immediately).')
+}
+
+async function ensureAuthenticated(){
+  const hashToken=consumeHashToken()
+  if(hashToken){
+    authInFlight=(async()=>{
+      try{
+        await authenticateWithToken(hashToken)
+        authReady=true
+        reloadCustomThemeCss()
+        refreshJobs()
+        return true
+      }finally{
+        authInFlight=null
+      }
+    })()
+    return authInFlight
+  }
+  if(authInFlight)return authInFlight
+  if(authReady&&getCsrfToken())return true
+  authInFlight=(async()=>{
+    try{
+      const status=await checkAuthStatus()
+      if(status?.authenticated){
+        authReady=true
+        reloadCustomThemeCss()
+        refreshJobs()
+        return true
+      }
+      authReady=false
+      return false
+    }finally{
+      authInFlight=null
+    }
+  })()
+  return authInFlight
+}
+
 async function render(refresh=false){
   const n=advance()
+  try{
+    const okAuth=await ensureAuthenticated()
+    if(n!==turn())return
+    if(!okAuth){
+      visibleSection=undefined
+      renderPortalSignIn()
+      return
+    }
+  }catch(err){
+    if(n!==turn())return
+    visibleSection=undefined
+    renderPortalSignIn(err.message)
+    return
+  }
   const [page,key,part,value]=location.hash.slice(1).split('/')
   try{
     if(refresh||!loadedPracticeView(page,key)){
@@ -1258,6 +1380,11 @@ async function render(refresh=false){
   }catch(e){
     if(n!==turn())return
     visibleSection=undefined
+    if(e?.authRequired){
+      authReady=false
+      renderPortalSignIn(e.message)
+      return
+    }
     loading(false)
     main.replaceChildren()
     heading('Couldn’t load this page')

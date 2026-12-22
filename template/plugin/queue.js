@@ -4,6 +4,8 @@ import {buildCustomThemeCss,importTweakcnTheme} from './custom-theme.js'
 import {adviseCase,adviseThread,draftGroupSplit,draftSplit,draftThread as draftSingleThread,filterExpandedCluster,fingerprint} from './deliberation.js'
 import {executeGroupSplitScope,executeSingleThread,executeSplitScope,markSingleThread,reopenSingleThread,replySingleThread,syncFollowUpReplies} from './execute.js'
 import {collectOpenShellTelemetry,createVerificationExecutionId,OPENSHELL_VERIFY_PRESET,prepareOpenShellVerification} from './openshell.js'
+
+const TRUSTED_SANDBOX_TELEMETRY=Symbol('clawback.trustedSandboxTelemetry')
 import {practiceRows} from './practice.js'
 import {exampleRows} from './example.js'
 import {normalizeRepoRef,privateWriter,repoReader,verifyRepoAccess} from './private.js'
@@ -205,7 +207,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       verificationAgent,
       defaultVerifyAgent:effectiveDefaultVerify,
       openshellSandbox:readSetting('openshellSandbox',''),
-      requireOpenShell:Boolean(readSetting('requireOpenShell',false)),
+      requireOpenShell:Boolean(readSetting('requireOpenShell',true)),
       openshellVerifyPreset:OPENSHELL_VERIFY_PRESET,
       replySyncIntervalHours,
       lastReplySyncAt:readSetting('lastReplySyncAt',null),
@@ -711,16 +713,38 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const get=options.reader||activeReader
     const prior=state.groupHistory.length?recallForThread(state,row.packet,{limit:2}):[]
     const linkedPrs=row.packet.type==='PR'?[]:leads(row.packet)
+    if(input&&Object.prototype.hasOwnProperty.call(input,'sandbox')){
+      throw Error('Client advice requests cannot supply sandbox enforcement evidence.')
+    }
+    const trustedEvidence=options?.[TRUSTED_SANDBOX_TELEMETRY]||null
     let verification=row.verification||null
-    if(typeof input?.verification==='string'&&input.verification.trim()){
-      const sandbox=input?.sandbox||verification?.sandbox||null
-      verification={summary:input.verification.trim().slice(0,4000),at:now(),...(sandbox?{sandbox}:{})}
+    if(trustedEvidence&&typeof input?.verification==='string'&&input.verification.trim()){
+      verification={
+        summary:input.verification.trim().slice(0,4000),
+        at:trustedEvidence.at||now(),
+        source:'verified_run',
+        repo:trustedEvidence.repo||row.packet.repo,
+        target:trustedEvidence.target||row.packet.key,
+        mainSha:trustedEvidence.mainSha||null,
+        sessionKey:trustedEvidence.sessionKey||null,
+        executionId:trustedEvidence.executionId||null,
+        ...(trustedEvidence.sandbox?{sandbox:trustedEvidence.sandbox}:{})
+      }
       const curRow=read(row.packet.key)
       if(curRow){
         curRow.verification=verification
         store.updateCaseInPlace(row.packet.key,curRow)
       }
-      logEvent({source:'database',action:'Recorded main verification findings for #'+row.packet.id,target:row.packet.key,effect:'executed',status:'ok'})
+      logEvent({source:'database',action:'Recorded verified main findings for #'+row.packet.id,target:row.packet.key,effect:'executed',status:'ok'})
+    }else if(typeof input?.verification==='string'&&input.verification.trim()){
+      // Manual edits/pastes are recorded separately as manual assertions and detach any prior sandbox telemetry.
+      verification={summary:input.verification.trim().slice(0,4000),at:now(),source:'manual'}
+      const curRow=read(row.packet.key)
+      if(curRow){
+        curRow.verification=verification
+        store.updateCaseInPlace(row.packet.key,curRow)
+      }
+      logEvent({source:'database',action:'Recorded manual verification findings for #'+row.packet.id,target:row.packet.key,effect:'executed',status:'ok'})
     }
     progress('Checking #'+row.packet.id+' against default branch')
     const prTargets=row.packet.type==='PR'?[{id:row.packet.id}]:linkedPrs.slice(0,3)
@@ -800,13 +824,31 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     }
     const t0=Date.now()
     const prior=state.groupHistory.length?recallForGroup(state,group,{limit:2}):[]
+    if(input&&Object.prototype.hasOwnProperty.call(input,'sandbox')){
+      throw Error('Client advice requests cannot supply sandbox enforcement evidence.')
+    }
+    const trustedEvidence=options?.[TRUSTED_SANDBOX_TELEMETRY]||null
     const verMap=readSetting('groupVerification',{})
     let verification=verMap[group.id]||verMap['family:'+group.family]||null
-    if(typeof input?.verification==='string'&&input.verification.trim()){
-      const sandbox=input?.sandbox||verification?.sandbox||null
-      verification={summary:input.verification.trim().slice(0,4000),at:now(),...(sandbox?{sandbox}:{})}
+    if(trustedEvidence&&typeof input?.verification==='string'&&input.verification.trim()){
+      verification={
+        summary:input.verification.trim().slice(0,4000),
+        at:trustedEvidence.at||now(),
+        source:'verified_run',
+        repo:trustedEvidence.repo||group.repo,
+        target:trustedEvidence.target||group.id,
+        mainSha:trustedEvidence.mainSha||null,
+        sessionKey:trustedEvidence.sessionKey||null,
+        executionId:trustedEvidence.executionId||null,
+        ...(trustedEvidence.sandbox?{sandbox:trustedEvidence.sandbox}:{})
+      }
       writeSetting('groupVerification',{...verMap,[group.id]:verification,['family:'+group.family]:verification})
-      logEvent({source:'database',action:'Recorded main verification findings for shared case',target:clipLabel(group.question,60),effect:'executed',status:'ok'})
+      logEvent({source:'database',action:'Recorded verified main findings for shared case',target:clipLabel(group.question,60),effect:'executed',status:'ok'})
+    }else if(typeof input?.verification==='string'&&input.verification.trim()){
+      // Manual edits/pastes are recorded separately as manual assertions and detach any prior sandbox telemetry.
+      verification={summary:input.verification.trim().slice(0,4000),at:now(),source:'manual'}
+      writeSetting('groupVerification',{...verMap,[group.id]:verification,['family:'+group.family]:verification})
+      logEvent({source:'database',action:'Recorded manual verification findings for shared case',target:clipLabel(group.question,60),effect:'executed',status:'ok'})
     }
     progress('Checking PRs & recent merges against default branch')
     const seedItem=group.items.find(i=>i.type!=='PR'&&!i.exclusion)||group.items[0]
@@ -1397,7 +1439,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       :readSetting('openshellSandbox','')
     const requireSandbox=input?.requireSandbox!==undefined
       ?Boolean(input.requireSandbox)
-      :Boolean(readSetting('requireOpenShell',false))
+      :Boolean(readSetting('requireOpenShell',true))
     const shouldCheckSandbox=verifyFn===runVerifyTurn||prepareSandbox!==prepareOpenShellVerification||collectSandbox!==collectOpenShellTelemetry||requireSandbox
 
     // Verify OpenClaw agent-to-OpenShell execution binding AND resolve the intended Ready OpenShell sandbox
@@ -1517,12 +1559,27 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     logEvent({source:'session',action:'Verified '+label+' against main'+blockedNote,target:sessionRecord.sessionKey,effect:'executed',status:'ok',durationMs:Date.now()-t0,detail:{sessionKey:sessionRecord.sessionKey,executionId,url:sessionUrl,summary:verified.summary,...(sandbox?{sandbox}:{})}})
 
     progress('Updating closure plan with verification findings')
+    const trustedEvidence={
+      sandbox,
+      repo,
+      target:targetId,
+      mainSha:mainCheck?.mainSha||null,
+      sessionKey:sessionRecord.sessionKey,
+      executionId,
+      at:sessionRecord.seededAt
+    }
     let advice
     if(kind==='thread'){
       const freshRow=read(targetId)
-      advice=await adviseSingleThread({key:freshRow.packet.key,version:freshRow.version,verification:verified.summary,sandbox},{run,reader:get,progress,signal,model:adviceModel})
+      advice=await adviseSingleThread(
+        {key:freshRow.packet.key,version:freshRow.version,verification:verified.summary},
+        {run,reader:get,progress,signal,model:adviceModel,[TRUSTED_SANDBOX_TELEMETRY]:trustedEvidence}
+      )
     }else{
-      advice=await adviseGroupCase({id:targetId,verification:verified.summary,sandbox},{run,reader:get,progress,signal,model:adviceModel})
+      advice=await adviseGroupCase(
+        {id:targetId,verification:verified.summary},
+        {run,reader:get,progress,signal,model:adviceModel,[TRUSTED_SANDBOX_TELEMETRY]:trustedEvidence}
+      )
     }
     return {
       kind,
@@ -1530,7 +1587,17 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       href,
       sessionKey:sessionRecord.sessionKey,
       sessionUrl,
-      verification:{summary:verified.summary,at:sessionRecord.seededAt,...(sandbox?{sandbox}:{})},
+      verification:{
+        summary:verified.summary,
+        at:sessionRecord.seededAt,
+        source:'verified_run',
+        repo,
+        target:targetId,
+        mainSha:mainCheck?.mainSha||null,
+        sessionKey:sessionRecord.sessionKey,
+        executionId,
+        ...(sandbox?{sandbox}:{})
+      },
       advice,
       summary:advice?.summary||verified.summary.slice(0,180)
     }

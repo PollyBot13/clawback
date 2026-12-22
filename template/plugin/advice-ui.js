@@ -155,20 +155,23 @@ function renderOpenShellBanner(parent,sandbox){
 
 function renderVerificationDrawer(box,{state,kind,adviseInput,onAdviseReady,verification,chatTarget,hasVerifySession}){
   const hasSaved=Boolean(verification?.summary)
-  const sb=verification?.sandbox
+  const isManual=verification?.source==='manual'
+  const sb=isManual?null:verification?.sandbox
   const sbState=sb?.state||(sb?.verified?'verified_enforcement':null)
-  const sbSuffix=sb?.backend!=='openshell'
-    ?''
-    :sbState==='verified_enforcement'
-      ?(sb.blockedCount?(' · OpenShell verified · blocked '+sb.blockedCount):' · OpenShell verified')
-      :sbState==='uncorrelated_telemetry'
-        ?' · OpenShell uncorrelated'
-        :sbState==='collection_failed'
-          ?' · OpenShell collection failed'
-          :' · OpenShell unverified'
+  const sbSuffix=isManual
+    ?' · manual findings'
+    :sb?.backend!=='openshell'
+      ?''
+      :sbState==='verified_enforcement'
+        ?(sb.blockedCount?(' · OpenShell verified · blocked '+sb.blockedCount):' · OpenShell verified')
+        :sbState==='uncorrelated_telemetry'
+          ?' · OpenShell uncorrelated'
+          :sbState==='collection_failed'
+            ?' · OpenShell collection failed'
+            :' · OpenShell unverified'
   const det=details(box,hasSaved?'Live verification findings ('+stamp(verification.at)+sbSuffix+')':'Verification findings & manual re-evaluate')
   det.classList.add('verify-attach')
-  if(sb?.backend==='openshell')renderOpenShellBanner(det,sb)
+  if(!isManual&&sb?.backend==='openshell')renderOpenShellBanner(det,sb)
   const preview=hasSaved?renderFormattedSummary(det,verification.summary):null
   const area=el(det,'textarea')
   area.rows=5

@@ -10,7 +10,9 @@ from playwright.sync_api import expect, sync_playwright
 
 
 ROOT = Path(os.getenv("PLUGIN_ROOT", "template/plugin")).resolve()
-URL = "http://127.0.0.1:14368/practice/"
+TOKEN = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718"
+URL = "http://127.0.0.1:14368/practice/#token=" + TOKEN
+HEALTH_URL = "http://127.0.0.1:14368/health"
 QUEUE = "**/practice/queue"
 FIRST = "Which format should invoice downloads use by default?"
 SECOND = "Should a timed-out job retry automatically?"
@@ -121,13 +123,13 @@ def walkthrough(browser, width):
 
 
 with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
-    env = dict(os.environ, PORT="14368", CLAWBACK_DIR=tmp, CLAWBACK_ENABLE_FIXTURE_ROUTES="1")
+    env = dict(os.environ, PORT="14368", CLAWBACK_DIR=tmp, CLAWBACK_ENABLE_FIXTURE_ROUTES="1", CLAWBACK_PORTAL_TOKEN=TOKEN)
     server = subprocess.Popen(["node", str(ROOT / "portal.js")], env=env)
     try:
         for _ in range(60):
             assert server.poll() is None
             try:
-                urllib.request.urlopen(URL, timeout=1).close()
+                urllib.request.urlopen(HEALTH_URL, timeout=1).close()
                 break
             except OSError:
                 time.sleep(.1)

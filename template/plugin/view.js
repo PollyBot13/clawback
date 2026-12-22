@@ -28,13 +28,51 @@ export function button(parent,text,fn,cls){
   }
   return b
 }
+let csrfToken=''
+export const getCsrfToken=()=>csrfToken
+export const setCsrfToken=t=>{csrfToken=typeof t==='string'?t:''}
+export function routePrefix(){
+  return ['/example/','/practice/'].includes(location.pathname)?location.pathname.slice(0,-1):''
+}
+export async function checkAuthStatus(){
+  const res=await fetch(routePrefix()+'/auth/status',{credentials:'same-origin',signal:AbortSignal.timeout(8000)})
+  if(!res.ok)return {authenticated:false,csrf:''}
+  const body=await res.json()
+  if(body?.authenticated&&body.csrf)setCsrfToken(body.csrf)
+  return body
+}
+export async function authenticateWithToken(token){
+  const res=await fetch(routePrefix()+'/auth/session',{
+    method:'POST',
+    credentials:'same-origin',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({token:String(token||'').trim()})
+  })
+  if(!res.ok){
+    const err=Error(res.status===401?'Invalid Portal token. Run `openclaw clawback token` to verify your local token.':'Could not authenticate with the Clawback Portal.')
+    err.authRequired=true
+    throw err
+  }
+  const body=await res.json()
+  if(body?.csrf)setCsrfToken(body.csrf)
+  return body
+}
 export async function request(path,data){
-  const prefix=['/example/','/practice/'].includes(location.pathname)?location.pathname.slice(0,-1):''
+  const prefix=routePrefix()
+  const headers=data
+    ?{'Content-Type':'application/json',...(csrfToken?{'X-Clawback-Csrf':csrfToken}:{})}
+    :undefined
   const options=data
-    ?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}
-    :{signal:AbortSignal.timeout(15000)}
+    ?{method:'POST',credentials:'same-origin',headers,body:JSON.stringify(data)}
+    :{credentials:'same-origin',signal:AbortSignal.timeout(15000)}
   const res=await fetch(prefix+path,options)
-  if(res.status===401||res.status===403)throw Error('Access expired or blocked. Reopen Clawback from OpenClaw → Portals.')
+  if(res.status===401){
+    setCsrfToken('')
+    const err=Error('Sign in with your Clawback Portal token to access the Decision Desk.')
+    err.authRequired=true
+    throw err
+  }
+  if(res.status===403)throw Error('Access expired or blocked. Reopen Clawback from `openclaw clawback open` or OpenClaw → Portals.')
   if(!res.ok)throw Error(res.status===409?await res.text():'Desk unavailable. Check the preview server and reconnect.')
   if(!res.headers.get('Content-Type')?.includes('application/json'))throw Error('Waiting for the desk. Reopen Clawback from Portals.')
   return res.json()

@@ -5,19 +5,21 @@ from playwright.sync_api import sync_playwright,expect
 
 root=Path(os.environ.get('PLUGIN_ROOT','template/plugin')).resolve()
 port=14352
+token='b1c2d3e4f5a60718293a4b5c6d7e8f90b1c2d3e4f5a60718'
 url=f'http://127.0.0.1:{port}'
 def start():
-    server=subprocess.Popen(['node',str(root/'portal.js')],env=dict(os.environ,PORT=str(port),CLAWBACK_DIR=tmp,CLAWBACK_ENABLE_FIXTURE_ROUTES='1'))
+    server=subprocess.Popen(['node',str(root/'portal.js')],env=dict(os.environ,PORT=str(port),CLAWBACK_DIR=tmp,CLAWBACK_ENABLE_FIXTURE_ROUTES='1',CLAWBACK_PORTAL_TOKEN=token))
     for _ in range(60):
         assert server.poll() is None
         try:
-            urllib.request.urlopen(url).close()
+            urllib.request.urlopen(url+'/health').close()
             return server
         except OSError:time.sleep(.1)
     server.terminate()
     raise TimeoutError('No desk')
 def state(prefix=''):
-    with urllib.request.urlopen(url+prefix+'/queue') as f:return json.load(f)
+    req=urllib.request.Request(url+prefix+'/queue',headers={'Authorization':'Bearer '+token})
+    with urllib.request.urlopen(req) as f:return json.load(f)
 def click(p,text):p.get_by_text(text,exact=True).first.click()
 def title(p,value):expect(p.locator('h1')).to_contain_text(value)
 def shot(p,name):
@@ -34,7 +36,7 @@ with tempfile.TemporaryDirectory() as tmp,sync_playwright() as pw:
         for page in [p,q]:
             page.set_default_timeout(4000)
             page.on('pageerror',lambda e: errors.append(str(e)))
-        p.goto(url+'/practice/#home')
+        p.goto(url+'/practice/#home&token='+token)
         title(p,'invoice downloads')
         shot(p,'practice')
         data=state('/practice')
@@ -64,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp,sync_playwright() as pw:
         expect(p.locator('.card')).to_have_count(2)
         server.terminate();server.wait()
         server=start()
-        q.goto(url+'/practice/#home')
+        q.goto(url+'/practice/#home&token='+token)
         title(q,'invoice downloads')
         expect(q.locator('input[name=plan]').nth(1)).to_be_checked()
         q.locator('.impact-row summary').first.click()
@@ -95,7 +97,7 @@ with tempfile.TemporaryDirectory() as tmp,sync_playwright() as pw:
         assert len(state('/practice')['groupHistory'])==3
         assert not state()['groupHistory']
         assert not state('/example')['groupHistory']
-        p.goto(url+'/example/#home')
+        p.goto(url+'/example/#home&token='+token)
         p.get_by_label('Action for PR #4').select_option('Review')
         p.locator('.impact-row summary').nth(3).click()
         p.get_by_label('Unsent reply for PR #4').fill('We are closing this today.')

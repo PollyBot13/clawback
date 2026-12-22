@@ -348,9 +348,9 @@ export async function seedReviewSession({sessionKey,brief,label='',model=default
 
 // Run a background OpenClaw verification turn against main in a durable session and return
 // the agent's verification report so Clawback can automatically re-evaluate its advice.
-// When requireSandbox=true, fails closed before execution unless sandboxBinding proves the
-// target session/agent is bound to a Ready OpenShell sandbox.
-export async function runVerifyTurn({sessionKey,brief,model=defaultModel,requireSandbox=false,sandboxBinding=null,signal,runCli=spawnOpenClaw}){
+// Fails closed by default (requireSandbox=true) unless sandboxBinding proves the target
+// session/agent is bound to a Ready OpenShell sandbox, or the operator explicitly opts out.
+export async function runVerifyTurn({sessionKey,brief,model=defaultModel,requireSandbox=true,sandboxBinding=null,signal,runCli=spawnOpenClaw}){
   if(typeof sessionKey!=='string'||!/^agent:[a-z0-9_-]+:clawback-verify-[a-z0-9_-]{4,64}$/i.test(sessionKey)){
     throw Error('Invalid verification session key.')
   }

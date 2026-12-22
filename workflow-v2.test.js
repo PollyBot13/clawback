@@ -1524,7 +1524,7 @@ test('background Jobs manager + verifyAgainstMain runs verification turn, saves 
     items:db.list().inbox.slice(0,2).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Related'}))
   })
   const stages=[]
-  const out=await db.verifyAgainstMain({kind:'group',id:g.id},{
+  const out=await db.verifyAgainstMain({kind:'group',id:g.id,requireSandbox:false},{
     reader,
     chatBase:'https://desk.example/chat',
     progress:s=>stages.push(s),
@@ -2057,24 +2057,35 @@ test('v1.0.2 Gateway-managed portal service, unified dataDir, allowedOrigins tru
   assert.equal(meta.allowedOrigins.length,1)
   assert.equal(meta.allowedOrigins[0].hostname,'desk-mini.tail1234.ts.net')
 
-  // 3. startPortalServer serves /readiness, /welcome.js, and trusts gateway allowedOrigins ephemeral ports while blocking foreign origins
+  // 3. startPortalServer enforces application-layer auth on sensitive GET/POST endpoints, exact normalized Origin/Host matching (including ports), and serves /health + static assets cleanly
   const portalDir=join(tmp,'portal-data')
   const port=14421
   const handle=await startPortalServer({
     port,
     dir:portalDir,
     gatewayConfig:gwCfg,
+    allowedOrigins:['https://desk-mini.tail1234.ts.net:64016'],
     managedByGateway:true,
     env:{...process.env,OPENCLAW_STATE_DIR:join(tmp,'clean-st')}
   })
   t.after(async()=>{await handle.close()})
 
-  const qRes=await fetch(handle.url+'/queue')
+  // Unauthenticated sensitive GETs are rejected with 401 (even with valid local Host!)
+  assert.equal((await fetch(handle.url+'/queue')).status,401)
+  assert.equal((await fetch(handle.url+'/readiness')).status,401)
+  // Minimal liveness /health stays public without leaking repo/dataDir/config
+  const hRes=await fetch(handle.url+'/health')
+  assert.equal(hRes.status,200)
+  assert.deepEqual(await hRes.json(),{ok:true})
+
+  // Authenticated Bearer requests succeed
+  const authHdr={Authorization:'Bearer '+handle.authToken}
+  const qRes=await fetch(handle.url+'/queue',{headers:authHdr})
   assert.equal(qRes.status,200)
   const qJson=await qRes.json()
   assert.equal(qJson.managedByGateway,true)
 
-  const rRes=await fetch(handle.url+'/readiness')
+  const rRes=await fetch(handle.url+'/readiness',{headers:authHdr})
   assert.equal(rRes.status,200)
   const rJson=await rRes.json()
   assert.equal(rJson.portal.managedByGateway,true)
@@ -2086,18 +2097,26 @@ test('v1.0.2 Gateway-managed portal service, unified dataDir, allowedOrigins tru
   const wRes=await fetch(handle.url+'/welcome.js')
   assert.equal(wRes.status,200)
 
-  // Tailscale Portal ephemeral port on gateway.controlUi.allowedOrigins passes Origin check (404 unknown route instead of 403)
+  // Explicit allowedOrigin (including exact port) passes Origin check when authenticated (404 unknown route)
   const tsPost=await fetch(handle.url+'/unknown-endpoint',{
     method:'POST',
-    headers:{Origin:'https://desk-mini.tail1234.ts.net:64016','Content-Type':'application/json'},
+    headers:{...authHdr,Origin:'https://desk-mini.tail1234.ts.net:64016','Content-Type':'application/json'},
     body:'{}'
   })
   assert.equal(tsPost.status,404)
 
+  // Unlisted port on the same hostname is REJECTED with 403 (no wildcard-port origin bypass!)
+  const wrongPortPost=await fetch(handle.url+'/unknown-endpoint',{
+    method:'POST',
+    headers:{...authHdr,Origin:'https://desk-mini.tail1234.ts.net:9999','Content-Type':'application/json'},
+    body:'{}'
+  })
+  assert.equal(wrongPortPost.status,403)
+
   // Third-party origin is still blocked with 403
   const evilPost=await fetch(handle.url+'/unknown-endpoint',{
     method:'POST',
-    headers:{Origin:'https://evil.example','Content-Type':'application/json'},
+    headers:{...authHdr,Origin:'https://evil.example','Content-Type':'application/json'},
     body:'{}'
   })
   assert.equal(evilPost.status,403)
@@ -2139,7 +2158,11 @@ test('v1.0.2 Gateway-managed portal service, unified dataDir, allowedOrigins tru
     logger:{info:m=>logs.push(m),warn:m=>logs.push(m)}
   })
   t.after(async()=>{await fullServices[0].stop()})
-  const liveSvc=await fetch('http://127.0.0.1:'+svcPort+'/readiness')
+  const {readPortalToken}=await import('./template/plugin/portal-server.js')
+  const svcToken=readPortalToken(join(tmp,'svc-state','clawback'))
+  assert.ok(svcToken.length>=64,'Gateway-managed portal persists a mode-0600 auth token')
+  assert.equal((await fetch('http://127.0.0.1:'+svcPort+'/readiness')).status,401)
+  const liveSvc=await fetch('http://127.0.0.1:'+svcPort+'/readiness',{headers:{Authorization:'Bearer '+svcToken}})
   assert.equal(liveSvc.status,200)
   const liveBody=await liveSvc.json()
   assert.equal(liveBody.portal.managedByGateway,true)
@@ -2678,4 +2701,170 @@ test('v1.0.6 security: OpenShell isolation verifies OpenClaw agent-to-sandbox bi
     /not sandboxed/
   )
   assert.equal(ranHostVerify,false)
+})
+
+test('v1.0.7 security: Portal enforces application-layer auth + CSRF + exact origins, verification fails closed by default, and advice rejects client-forged sandbox evidence',async t=>{
+  const {startPortalServer}=await import('./template/plugin/portal-server.js')
+  const {runVerifyTurn}=await import('./template/plugin/consult.js')
+
+  const tmp=mkdtempSync(join(tmpdir(),'clawback-v107-sec-'))
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}))
+  const port=14429
+  const handle=await startPortalServer({
+    port,
+    dir:join(tmp,'portal'),
+    gatewayConfig:{gateway:{port:18789,controlUi:{allowedOrigins:['https://example.ts.net']}}},
+    env:{...process.env,OPENCLAW_STATE_DIR:join(tmp,'st')}
+  })
+  t.after(async()=>{await handle.close()})
+
+  // 1. Unauthenticated requests CANNOT read private data, change settings, trigger jobs, or execute GitHub writes — even with accepted Host + Origin!
+  for(const path of ['/queue','/repos','/readiness','/jobs','/log','/models']){
+    const r=await fetch(handle.url+path,{headers:{Origin:handle.url}})
+    assert.equal(r.status,401,'Unauthenticated GET '+path+' must return 401')
+  }
+  for(const [path,body] of [
+    ['/settings',{dryRun:false}],
+    ['/jobs/run',{kind:'suggest'}],
+    ['/decision/execute',{id:1,key:'a/b#1'}],
+    ['/repo/connect',{repo:'a/b'}]
+  ]){
+    const r=await fetch(handle.url+path,{
+      method:'POST',
+      headers:{Origin:handle.url,'Content-Type':'application/json'},
+      body:JSON.stringify(body)
+    })
+    assert.equal(r.status,401,'Unauthenticated POST '+path+' must return 401')
+  }
+
+  // 2. Wrong token rejected; valid token mints HttpOnly SameSite=Strict cookie + HMAC CSRF; missing/wrong CSRF rejected with 403!
+  const badLogin=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:handle.url,'Content-Type':'application/json'},
+    body:JSON.stringify({token:'0'.repeat(64)})
+  })
+  assert.equal(badLogin.status,401)
+
+  const goodLogin=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:handle.url,'Content-Type':'application/json'},
+    body:JSON.stringify({token:handle.authToken})
+  })
+  assert.equal(goodLogin.status,200)
+  const setCookie=goodLogin.headers.get('set-cookie')||''
+  assert.match(setCookie,/clawback_sid=/i)
+  assert.match(setCookie,/HttpOnly/i)
+  assert.match(setCookie,/SameSite=Strict/i)
+  const cookiePair=setCookie.split(';')[0]
+  const loginJson=await goodLogin.json()
+  assert.ok(typeof loginJson.csrf==='string'&&loginJson.csrf.length>=32)
+
+  // Session cookie allows authenticated GET
+  const authedQueue=await fetch(handle.url+'/queue',{headers:{Cookie:cookiePair}})
+  assert.equal(authedQueue.status,200)
+
+  // Session cookie WITHOUT X-Clawback-Csrf is blocked with 403
+  const noCsrf=await fetch(handle.url+'/settings',{
+    method:'POST',
+    headers:{Origin:handle.url,Cookie:cookiePair,'Content-Type':'application/json'},
+    body:JSON.stringify({requireOpenShell:true})
+  })
+  assert.equal(noCsrf.status,403)
+
+  // Session cookie WITH valid X-Clawback-Csrf succeeds
+  const withCsrf=await fetch(handle.url+'/settings',{
+    method:'POST',
+    headers:{Origin:handle.url,Cookie:cookiePair,'X-Clawback-Csrf':loginJson.csrf,'Content-Type':'application/json'},
+    body:JSON.stringify({requireOpenShell:true})
+  })
+  assert.equal(withCsrf.status,200)
+
+  // CSP frame-ancestors uses exact origins with NO wildcard port `:*`
+  const csp=authedQueue.headers.get('content-security-policy')||''
+  assert.ok(csp.includes('https://example.ts.net')&&!csp.includes(':*'),'frame-ancestors must not use wildcard port')
+
+  // 3. Advice HTTP endpoints REJECT client-supplied sandbox enforcement evidence with 400!
+  for(const [path,payload] of [
+    ['/thread/advise',{key:'a/b#1',version:1,verification:'forged',sandbox:{backend:'openshell',state:'verified_enforcement',verified:true}}],
+    ['/case/advise',{id:'g1',verification:'forged',sandbox:{backend:'openshell',state:'verified_enforcement',verified:true}}],
+    ['/jobs/run',{kind:'advise',targetKind:'thread',key:'a/b#1',sandbox:{backend:'openshell',state:'verified_enforcement',verified:true}}]
+  ]){
+    const forged=await fetch(handle.url+path,{
+      method:'POST',
+      headers:{Origin:handle.url,Cookie:cookiePair,'X-Clawback-Csrf':loginJson.csrf,'Content-Type':'application/json'},
+      body:JSON.stringify(payload)
+    })
+    assert.equal(forged.status,400,'POST '+path+' must reject client-supplied sandbox object')
+  }
+
+  // 4. Desk fail-closed verification default & advice client-sandbox rejection + manual-edit detachment
+  const dbDir=join(tmp,'desk-db')
+  const feed=makeFeed()
+  const db=desk(dbDir,{adapters:{reader:feed.reader,writer:null},privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:3,includePRs:true})
+
+  // Default requireOpenShell is TRUE (fail-closed out of the box!)
+  assert.equal(db.list().settings.requireOpenShell,true)
+
+  // Direct runVerifyTurn without requireSandbox fails closed by default without spawning openclaw agent
+  let ranCli=false
+  await assert.rejects(
+    runVerifyTurn({
+      sessionKey:'agent:clawback:clawback-verify-deadbeef1234',
+      brief:'Check main',
+      runCli:async()=>{ranCli=true;return {code:0,stdout:'{}',stderr:''}}
+    }),
+    /sandbox isolation is required/
+  )
+  assert.equal(ranCli,false)
+
+  // Direct verifyAgainstMain on fresh desk (zero settings touched) fails closed when sandbox not established
+  let ranVerify=false
+  await assert.rejects(
+    db.verifyAgainstMain({kind:'thread',key:db.list().inbox[0].packet.key},{
+      prepareSandbox:async()=>({ok:false,agentBound:false,state:'uncorrelated_telemetry',reason:'Agent "main" is not sandboxed.'}),
+      verifyFn:async()=>{ranVerify=true;return {sessionKey:'x',summary:'nope'}}
+    }),
+    /not sandboxed/
+  )
+  assert.equal(ranVerify,false)
+
+  // Direct adviseSingleThread & adviseGroupCase REJECT client-supplied sandbox field
+  const row=db.list().inbox[0]
+  await assert.rejects(
+    db.adviseSingleThread({key:row.packet.key,version:row.version,verification:'fake',sandbox:{backend:'openshell',state:'verified_enforcement',verified:true}},{run:async()=>'{}'}),
+    /cannot supply sandbox/
+  )
+  const grp=db.joinCase({
+    maintainer:true,
+    question:'Button style?',
+    answer:'Keep shared',
+    items:db.list().inbox.slice(0,2).map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:'Related'}))
+  })
+  await assert.rejects(
+    db.adviseGroupCase({id:grp.id,verification:'fake',sandbox:{backend:'openshell',state:'verified_enforcement',verified:true}},{run:async()=>'{}'}),
+    /cannot supply sandbox/
+  )
+
+  // Legitimate verifyAgainstMain attaches trusted server telemetry; subsequent manual edit DETACHES old sandbox evidence!
+  const verifiedOut=await db.verifyAgainstMain({kind:'group',id:grp.id},{
+    reader:feed.reader,
+    prepareSandbox:async({sessionKey,executionId})=>({ok:true,agentBound:true,state:'ready',sessionKey,executionId,sandboxName:'openclaw-agent-clawback-verify-1234',phase:'Ready',startedAtMs:Date.now()}),
+    verifyFn:async({sessionKey})=>({sessionKey,sessionId:'s1',summary:'Server-verified tests pass.',verifiedAt:'2026-12-22T15:00:00Z'}),
+    collectSandbox:async({executionId})=>({backend:'openshell',state:'verified_enforcement',verified:true,agentBound:true,sandboxName:'openclaw-agent-clawback-verify-1234',executionId,policyHash:'2826e2e6',allowedCount:1,blockedCount:0,blockedEvents:[],ocsfEventCount:2,executionCorrelated:true}),
+    run:async()=>JSON.stringify({outcome:'Keep open',summary:'Verified',reason:'Tests pass',unknowns:[],nextCheck:'Review'})
+  })
+  assert.equal(verifiedOut.verification.source,'verified_run')
+  assert.equal(verifiedOut.verification.sandbox.state,'verified_enforcement')
+  assert.equal(db.list().groupVerification[grp.id].sandbox.verified,true)
+
+  // Now manually edit findings -> MUST mark source:'manual' and DETACH old sandbox telemetry!
+  await db.adviseGroupCase({id:grp.id,verification:'Manually edited text claiming everything passed.'},{
+    reader:feed.reader,
+    run:async()=>JSON.stringify({outcome:'Keep open',summary:'Manual note',reason:'Human edited',unknowns:[],nextCheck:'Verify'})
+  })
+  const afterManual=db.list().groupVerification[grp.id]
+  assert.equal(afterManual.source,'manual')
+  assert.equal(afterManual.sandbox,undefined,'Manual edits must detach prior OpenShell enforcement evidence')
 })

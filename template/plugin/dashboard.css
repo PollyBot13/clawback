@@ -800,6 +800,12 @@ input.is-pinned:focus{outline:none;border-color:var(--border-strong);box-shadow:
 .card-pr-bar .pill-earned{margin-left:0}
 .card-expand-btn{padding:3px 10px;min-height:28px;font-size:12px;font-weight:580;border-radius:var(--radius-sm);background:var(--bg-elevated);border:1px solid var(--border-strong);color:var(--text-strong);cursor:pointer}
 .card-expand-btn:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-subtle)}
+.checkbox-row{display:flex;align-items:center;gap:10px;margin:14px 0 8px;font-size:13.5px;line-height:1.4;color:var(--text-strong);cursor:pointer}
+.checkbox-row input[type=checkbox]{width:16px;height:16px;margin:0;flex:0 0 auto;accent-color:var(--accent)}
+.auth-panel{max-width:520px;margin:32px auto}
+.auth-panel h1{margin-top:0}
+.auth-actions{margin-top:12px}
+.auth-tip{margin-top:14px}
 @media(max-width:860px){
   .welcome-grid{grid-template-columns:1fr}
 }

@@ -219,7 +219,7 @@ export function hasRunningJobs(){
   return knownRunning.size>0
 }
 
-export function initJobsBar({onJobCompleted=null,onNavigateJob=null}={}){
+export function initJobsBar({onJobCompleted=null,onNavigateJob=null,autoRefresh=false}={}){
   host=document.querySelector('#jobs-bar')
   hooks={onJobCompleted,onNavigateJob}
   if(!host)return
@@ -234,5 +234,5 @@ export function initJobsBar({onJobCompleted=null,onNavigateJob=null}={}){
     resizeObs.observe(host)
   }
   window.addEventListener('resize',syncBodyClearance)
-  refreshJobs()
+  if(autoRefresh)refreshJobs()
 }
