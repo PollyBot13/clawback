@@ -1,7 +1,7 @@
 {
-  "name": "clawback",
-  "version": "1.0.2",
-  "description": "One maintainer decision across many GitHub issues and competing PRs — OpenClaw agent template and local Decision Desk.",
+  "name": "@pollybot13/clawback",
+  "version": "1.0.3",
+  "description": "One maintainer decision across many GitHub issues and competing PRs — OpenClaw agent template, Gateway-managed Decision Desk, and CLI.",
   "license": "MIT",
   "keywords": [
     "openclaw",
