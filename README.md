@@ -88,12 +88,13 @@ Useful environment variables:
 
 ### 2. Install into OpenClaw (Template Agent or Code Plugin)
 
-**Option A — Full Clawback Agent Template (recommended for ClawHub):**
+**Option A — Full Clawback Agent Template (creates dedicated `clawback` agent + `SOUL.md` + bundled plugin):**
 ```bash
-openclaw templates validate template
-openclaw templates build template --out clawback-1.0.1.claw.tgz
-openclaw templates add ./clawback-1.0.1.claw.tgz
+git clone https://github.com/PollyBot13/clawback.git
+openclaw templates add ./clawback/template --accept-capabilities
+node ~/.openclaw/extensions/clawback/portal.js
 ```
+*(Or download `clawback-1.0.1.claw.tgz` from Releases, unpack with `tar -xzf clawback-1.0.1.claw.tgz`, and run `openclaw templates add ./package --accept-capabilities`.)*
 
 **Option B — Install as a Gateway Code Plugin (adds `clawback_*` tools to existing agents):**
 ```bash
