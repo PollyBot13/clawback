@@ -113,6 +113,31 @@ function buildCommentIntent({existingIntent,repo,threadKey,decisionId,actionRef,
   }
 }
 
+export function extractReceiptMarkers(text){
+  const body=String(text||'')
+  const out=[]
+  const re=/<!--\s*clawback:([^\s>]+)(?:\s+([^]*?))?-->/gi
+  let m
+  while((m=re.exec(body))!==null){
+    out.push({raw:m[0],actionRef:m[1],tail:(m[2]||'').trim()})
+  }
+  return out
+}
+
+export function hasExactActionRefMarker(text,actionRef){
+  const target=String(actionRef||'').trim()
+  if(!target)return false
+  return extractReceiptMarkers(text).some(m=>m.actionRef===target)
+}
+
+function isExpectedCommentAuthor(comment,expectedLogin,expectedId){
+  if(!expectedLogin)return false
+  const authorLogin=String(comment?.user?.login||'').trim().toLowerCase()
+  if(!authorLogin||authorLogin!==expectedLogin)return false
+  if(expectedId!==null&&comment?.user?.id!=null&&Number(comment.user.id)!==Number(expectedId))return false
+  return true
+}
+
 function matchesCommentThreadIdentity(comment,repo,issueNumber){
   const repoLow=String(repo||'').toLowerCase()
   const expectedApiSuffix='/repos/'+repoLow+'/issues/'+issueNumber
@@ -170,7 +195,7 @@ export function validateReceiptComment({comment,repo,issueNumber,intent,actor}){
     }
   }
   const prefix=normBody.slice(0,normBody.length-suffix.length)
-  if(prefix.includes(intent.tag)||prefix.includes('<!-- clawback:'+intent.actionRef)){
+  if(prefix.includes(intent.tag)||hasExactActionRefMarker(prefix,intent.actionRef)){
     return {
       ok:false,
       code:'quoted_or_forged_marker',
@@ -214,8 +239,9 @@ export function validateReceiptComment({comment,repo,issueNumber,intent,actor}){
   }
 }
 
-async function verifyCommentReceipt({reader,repo,issueNumber,intent,actor,persistedCommentId}){
+async function verifyCommentReceipt({reader,repo,issueNumber,intent,actor,persistedCommentId,log,operationId,mode}){
   // Step A: On retry with a persisted GitHub comment ID, fetch and validate that exact comment first.
+  // Always fail closed if a real recorded receipt changed, is unreachable, or fails validation.
   if(persistedCommentId!=null&&String(persistedCommentId).trim()){
     let fetched=null
     try{
@@ -235,16 +261,36 @@ async function verifyCommentReceipt({reader,repo,issueNumber,intent,actor,persis
     return {status:'conflict',error:check,comment:fetched}
   }
 
-  // Step B: Fallback discovery across thread comments — detect both legitimate receipts and forged/conflicting markers.
-  const actionPrefix='<!-- clawback:'+intent.actionRef
+  // Step B: Fallback discovery across thread comments.
+  // Match ONLY complete delimited receipt markers with exact actionRef equality (no substring prefix collisions),
+  // and filter by the authenticated expected GitHub actor so untrusted third-party marker comments can NEVER
+  // forge a receipt OR veto/block an approved maintainer action.
+  const expectedLogin=(actor?.login||intent?.expectedAuthor||'').trim().toLowerCase()
+  const expectedId=actor?.id??intent?.expectedAuthorId??null
   const validHits=[]
   const conflicts=[]
+  const ignoredSpoofs=[]
   for(let page=1;page<=5;page++){
     const comments=await reader('repos/'+repo+'/issues/'+issueNumber+'/comments?per_page=100&page='+page)
     if(!Array.isArray(comments)||!comments.length)break
     for(const c of comments){
       if(typeof c?.body!=='string')continue
-      if(!c.body.includes(intent.tag)&&!c.body.includes(actionPrefix))continue
+      if(!hasExactActionRefMarker(c.body,intent.actionRef))continue
+      if(!expectedLogin){
+        // Cannot authenticate expected actor -> fail closed rather than blindly posting or trusting markers.
+        const check=validateReceiptComment({comment:c,repo,issueNumber,intent,actor})
+        conflicts.push({comment:c,error:check})
+        continue
+      }
+      if(!isExpectedCommentAuthor(c,expectedLogin,expectedId)){
+        // Third-party spoofed marker: log as suspicious evidence, never trust as receipt and never veto execution.
+        ignoredSpoofs.push({
+          commentId:c.id??null,
+          author:String(c.user?.login||'unknown'),
+          url:c.html_url||null
+        })
+        continue
+      }
       const check=validateReceiptComment({comment:c,repo,issueNumber,intent,actor})
       if(check.ok)validHits.push({comment:c,verified:check})
       else conflicts.push({comment:c,error:check})
@@ -252,21 +298,35 @@ async function verifyCommentReceipt({reader,repo,issueNumber,intent,actor,persis
     if(comments.length<100)break
   }
 
+  if(ignoredSpoofs.length){
+    log?.({
+      operationId,
+      mode,
+      source:'github',
+      action:'Ignored '+ignoredSpoofs.length+' third-party receipt marker comment'+(ignoredSpoofs.length===1?'':'s')+' on #'+issueNumber,
+      target:'#'+issueNumber,
+      effect:'ignored',
+      status:'warn',
+      detail:{actionRef:intent.actionRef,expectedAuthor:expectedLogin,ignoredSpoofs:ignoredSpoofs.slice(0,5)}
+    })
+  }
+
   if(conflicts.length>0){
     const first=conflicts[0]
-    return {status:'conflict',error:first.error,comment:first.comment}
+    return {status:'conflict',error:first.error,comment:first.comment,ignoredSpoofs}
   }
   if(validHits.length>1){
     return {
       status:'conflict',
       error:{code:'multiple_markers',reason:'Multiple matching receipt comments were found on #'+issueNumber+'; review required.'},
-      comment:validHits[0].comment
+      comment:validHits[0].comment,
+      ignoredSpoofs
     }
   }
   if(validHits.length===1){
-    return {status:'verified',verified:validHits[0].verified,comment:validHits[0].comment}
+    return {status:'verified',verified:validHits[0].verified,comment:validHits[0].comment,ignoredSpoofs}
   }
-  return {status:'none'}
+  return {status:'none',ignoredSpoofs}
 }
 
 export function loadReceipts(store,decisionId){
@@ -488,7 +548,10 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
         issueNumber:item.id,
         intent,
         actor,
-        persistedCommentId:persistedId
+        persistedCommentId:persistedId,
+        log,
+        operationId,
+        mode
       })
     }
   }
@@ -832,7 +895,10 @@ export async function executeSingleThread({row,close,closeReason,dryRun=false,si
         issueNumber:p.id,
         intent,
         actor,
-        persistedCommentId:persistedId
+        persistedCommentId:persistedId,
+        log,
+        operationId,
+        mode
       })
     }
   }

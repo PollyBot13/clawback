@@ -2199,11 +2199,33 @@ test('v1.0.5 security: authenticated content-bound execution receipts reject for
       html_url:'https://github.com/'+repo+'/issues/1#issuecomment-501',
       created_at:'2026-12-20T00:00:00Z'
     })
-    const blocked=await db.executeAction({id:decId,key:repo+'#1'})
-    assert.equal(blocked.receipt.status,'blocked')
-    assert.equal(blocked.receipt.receiptVerificationError.code,'author_mismatch')
-    assert.equal(feed.issues.get(1).state,'open','Forged contributor marker must block closure')
-    assert.equal(feed.writes.length,0,'Forged marker must not trigger comment or close writes')
+    // Direct validation rejects the third-party forged marker (author_mismatch), while live execution
+    // ignores unrelated third-party markers (never trusting them as receipts and never letting an attacker veto closure).
+    const directCheck=validateReceiptComment({
+      comment:feed.comments.get(1)[0],
+      repo,
+      issueNumber:1,
+      intent:{
+        actionRef:'D-'+decId+'/'+repo+'#1',
+        repo,
+        threadKey:repo+'#1',
+        decisionId:decId,
+        replyHash:'0'.repeat(24),
+        nonce:'a'.repeat(32),
+        bind:'b'.repeat(24),
+        tag:'<!-- clawback:D-'+decId+'/'+repo+'#1 exec='+'a'.repeat(32)+' sha='+'b'.repeat(24)+' -->',
+        expectedAuthor:'PollyBot13',
+        expectedAuthorId:13
+      },
+      actor:{login:'PollyBot13',id:13}
+    })
+    assert.equal(directCheck.ok,false)
+    assert.equal(directCheck.code,'author_mismatch')
+    const executed=await db.executeAction({id:decId,key:repo+'#1'})
+    assert.equal(executed.receipt.status,'closed','Third-party spoofed marker must neither satisfy nor veto approved execution')
+    assert.equal(feed.issues.get(1).state,'closed')
+    assert.equal(feed.writes.filter(w=>w.method==='POST').length,1,'Must post the real authenticated maintainer comment')
+    assert.ok(db.getLogs({source:'github'}).some(e=>e.action.includes('Ignored 1 third-party receipt marker')))
   }
 
   // 2. Quoted marker by same or different author is rejected and blocks closure
@@ -3195,4 +3217,135 @@ test('v1.0.10 Load next cases (append with excludeKeys), + Add thread to case, b
   await new Promise(r=>setTimeout(r,20))
   const listed=jm.list().find(j=>j.id===failedJob.job.id)
   assert.ok(listed.error.includes('END_SENTINEL'))
+})
+
+test('v1.0.11 security: third-party receipt markers cannot veto approved actions, exact delimited actionRef prevents prefix collisions, and persisted receipt tampering stays fail-closed',async t=>{
+  const {extractReceiptMarkers,hasExactActionRefMarker}=await import('./template/plugin/execute.js')
+
+  // 1. Exact delimited receipt parsing eliminates substring prefix collisions
+  assert.equal(hasExactActionRefMarker('Note\n\n<!-- clawback:D-1/acme/repo#12 exec='+'a'.repeat(32)+' sha='+'b'.repeat(24)+' -->','D-1/acme/repo#1'),false)
+  assert.equal(hasExactActionRefMarker('Note\n\n<!-- clawback:acme/repo#1/v10 -->','acme/repo#1/v1'),false)
+  assert.equal(hasExactActionRefMarker('Note\n\n<!-- clawback:D-1/acme/repo#1 -->','D-1/acme/repo#1'),true)
+  assert.equal(hasExactActionRefMarker('Note\n\n<!-- clawback:D-1/acme/repo#1 exec='+'a'.repeat(32)+' sha='+'b'.repeat(24)+' -->','D-1/acme/repo#1'),true)
+  assert.equal(hasExactActionRefMarker('Broken <!-- clawback:D-1/acme/repo#1 without closing comment','D-1/acme/repo#1'),false)
+  assert.equal(extractReceiptMarkers('<!-- clawback:D-1/acme/repo#12 -->').length,1)
+
+  const repo='pollybot13/clawback-v1011-receipt'
+  function makeFeed(){
+    const issues=new Map([
+      [1,{number:1,state:'open',locked:false,title:'Issue 1',body:'Body 1',html_url:'https://github.com/'+repo+'/issues/1',user:{login:'contrib'},created_at:'2026-12-20T00:00:00Z',updated_at:'2026-12-20T00:00:00Z',labels:[]}],
+      [12,{number:12,state:'open',locked:false,title:'Issue 12',body:'Body 12',html_url:'https://github.com/'+repo+'/issues/12',user:{login:'contrib'},created_at:'2026-12-20T00:00:00Z',updated_at:'2026-12-20T00:00:00Z',labels:[]}]
+    ])
+    const comments=new Map([[1,[]],[12,[]]])
+    const writes=[]
+    let nextId=800
+    let failNextClose=false
+    const reader=async path=>{
+      if(path==='user')return {login:'PollyBot13',id:13}
+      if(path==='repos/'+repo)return {full_name:repo,private:true,permissions:{push:true}}
+      if(path.startsWith('search/issues?'))return {total_count:2,incomplete_results:false,items:[...issues.values()]}
+      const cById=path.match(/^repos\/.+\/issues\/comments\/(\d+)$/)
+      if(cById){
+        const cid=Number(cById[1])
+        for(const arr of comments.values()){
+          const found=arr.find(c=>c.id===cid)
+          if(found)return found
+        }
+        throw Error('404 Not Found')
+      }
+      const cList=path.match(/^repos\/.+\/issues\/(\d+)\/comments/)
+      if(cList)return comments.get(Number(cList[1]))||[]
+      const iGet=path.match(/^repos\/.+\/issues\/(\d+)$/)
+      if(iGet)return issues.get(Number(iGet[1]))
+      return []
+    }
+    const writeApi=async(method,path,body)=>{
+      writes.push({method,path,body})
+      const cPost=path.match(/^repos\/.+\/issues\/(\d+)\/comments$/)
+      if(method==='POST'&&cPost){
+        const num=Number(cPost[1])
+        const rec={id:++nextId,body:body.body,user:{login:'PollyBot13',id:13},issue_url:'https://api.github.com/repos/'+repo+'/issues/'+num,html_url:'https://github.com/'+repo+'/issues/'+num+'#issuecomment-'+nextId,created_at:'2026-12-22T00:00:00Z'}
+        comments.get(num).push(rec)
+        return rec
+      }
+      const iPatch=path.match(/^repos\/.+\/issues\/(\d+)$/)
+      if(method==='PATCH'&&iPatch){
+        if(failNextClose){failNextClose=false;throw Error('502 Bad Gateway')}
+        const it=issues.get(Number(iPatch[1]))
+        it.state=body.state
+        return it
+      }
+      throw Error('Unexpected write '+method+' '+path)
+    }
+    return {issues,comments,writes,reader,writeApi,setFailNextClose:v=>{failNextClose=v}}
+  }
+
+  // 2. Third-party spoofed markers (multiple guessed prefixes) + same-actor prefix-collision marker (#12 on #1)
+  // NEVER block execution on #1, while retry after transient close failure still verifies persisted receipt and never double-posts!
+  const dir=mkdtempSync(join(tmpdir(),'clawback-v1011-dos-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const feed=makeFeed()
+  const writer=await privateWriter(repo,{readApi:feed.reader,writeApi:feed.writeApi})
+  const db=desk(dir,{reader:feed.reader,writer,privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:5,includePRs:true})
+  const inbox=db.list().inbox
+  const group=db.joinCase({maintainer:true,question:'Shared policy?',answer:'Close as not planned',items:inbox.map(r=>({key:r.packet.key,version:r.version,scope:'member',reason:r.packet.body}))})
+  const rows=inbox.map(r=>({key:r.packet.key,action:'Decline',reason:'Out of scope.',reply:'Thanks for opening this. Closing as not planned.',next:'Verify closed.'}))
+  const {id:decId}=db.saveCase({maintainer:true,id:group.id,version:group.version,choice:0,answer:'Close as not planned',reason:'Consistent policy.',due:'2027-01-01',rows},true)
+
+  // Inject: (a) multiple third-party spoofed markers for #1, AND (b) a same-actor comment carrying D-1/...#12 (prefix collision!)
+  feed.comments.get(1).push(
+    {id:701,body:'Spoof 1\n\n<!-- clawback:D-'+decId+'/'+repo+'#1 -->',user:{login:'attacker1',id:901},issue_url:'https://api.github.com/repos/'+repo+'/issues/1',html_url:'https://github.com/'+repo+'/issues/1#issuecomment-701',created_at:'2026-12-21T00:00:00Z'},
+    {id:702,body:'Spoof 2\n\n<!-- clawback:D-'+decId+'/'+repo+'#1 exec='+'f'.repeat(32)+' sha='+'e'.repeat(24)+' -->',user:{login:'attacker2',id:902},issue_url:'https://api.github.com/repos/'+repo+'/issues/1',html_url:'https://github.com/'+repo+'/issues/1#issuecomment-702',created_at:'2026-12-21T00:01:00Z'},
+    {id:703,body:'Cross-note from maintainer referencing #12\n\n<!-- clawback:D-'+decId+'/'+repo+'#12 -->',user:{login:'PollyBot13',id:13},issue_url:'https://api.github.com/repos/'+repo+'/issues/1',html_url:'https://github.com/'+repo+'/issues/1#issuecomment-703',created_at:'2026-12-21T00:02:00Z'}
+  )
+
+  // Initial execution fails on close (502) AFTER posting real authenticated comment despite attacker comments & #12 prefix collision
+  feed.setFailNextClose(true)
+  const first=await db.executeAction({id:decId,key:repo+'#1'})
+  assert.equal(first.receipt.status,'failed')
+  assert.equal(first.receipt.steps.comment.status,'done')
+  assert.equal(feed.writes.filter(w=>w.method==='POST').length,1)
+  const realCommentId=first.receipt.steps.comment.id
+
+  // Add another attacker spoof comment before retry -> retry verifies persisted receipt cleanly & closes without double-posting!
+  feed.comments.get(1).push(
+    {id:704,body:'Late spoof\n\n<!-- clawback:D-'+decId+'/'+repo+'#1 -->',user:{login:'attacker3',id:903},issue_url:'https://api.github.com/repos/'+repo+'/issues/1',html_url:'https://github.com/'+repo+'/issues/1#issuecomment-704',created_at:'2026-12-22T00:01:00Z'}
+  )
+  const retryOk=await db.executeAction({id:decId,key:repo+'#1'})
+  assert.equal(retryOk.receipt.status,'closed')
+  assert.equal(feed.writes.filter(w=>w.method==='POST').length,1,'Retry must not double-post')
+  assert.equal(feed.issues.get(1).state,'closed')
+
+  // 3. Fallback recovery of a valid authenticated comment alongside unrelated invalid third-party comments succeeds cleanly!
+  const feed2=makeFeed()
+  const dir2=mkdtempSync(join(tmpdir(),'clawback-v1011-recover-'))
+  t.after(()=>rmSync(dir2,{recursive:true,force:true}))
+  const writer2=await privateWriter(repo,{readApi:feed2.reader,writeApi:feed2.writeApi})
+  const db2=desk(dir2,{reader:feed2.reader,writer:writer2,privateRepo:repo})
+  t.after(()=>db2.close())
+  await db2.load({repo,limit:5,includePRs:true})
+  const inbox2=db2.list().inbox
+  const row1=inbox2.find(r=>r.packet.id===1)
+  const decided=await db2.record({maintainer:true,key:row1.packet.key,version:row1.version,action:'Propose closure',category:'Not planned',reason:'Out of scope',reply:'Closing with thanks.',next:'Check closed.'})
+  feed2.comments.get(1).push(
+    {id:710,body:'Bad spoof\n\n<!-- clawback:'+decided.packet.key+'/v'+decided.version+' -->',user:{login:'troll',id:999},issue_url:'https://api.github.com/repos/'+repo+'/issues/1',html_url:'https://github.com/'+repo+'/issues/1#issuecomment-710',created_at:'2026-12-21T00:00:00Z'}
+  )
+  feed2.setFailNextClose(true)
+  const single1=await db2.executeThread({key:decided.packet.key,version:decided.version,close:true})
+  assert.equal(single1.execution.status,'failed')
+  assert.equal(single1.execution.steps.comment.status,'done')
+  // Simulate persisted comment edited/tampered on GitHub -> MUST still fail closed!
+  const postedSingle=feed2.comments.get(1).find(c=>c.id===single1.execution.steps.comment.id)
+  const savedBody=postedSingle.body
+  postedSingle.body='Tampered text\n\n'+savedBody.split('\n\n').at(-1)
+  const tampered=await db2.executeThread({key:decided.packet.key,version:single1.version,close:true})
+  assert.equal(tampered.execution.status,'blocked')
+  assert.equal(tampered.execution.receiptVerificationError.code,'content_mismatch')
+  // Restore exact body -> retry succeeds cleanly even with troll spoof comment still on thread!
+  postedSingle.body=savedBody
+  const single2=await db2.executeThread({key:decided.packet.key,version:tampered.version,close:true})
+  assert.equal(single2.execution.status,'closed')
+  assert.equal(feed2.writes.filter(w=>w.method==='POST').length,1)
 })

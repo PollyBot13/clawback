@@ -89,7 +89,7 @@ Install straight from **OpenClaw Control UI → New agent → Browse templates �
 ```bash
 openclaw templates add @pollybot13/clawback --accept-capabilities
 ```
-*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.10.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`. Note: on fresh OpenClaw installs `plugins.allow` is unset so 1-click Add works out of the box; on allowlist-hardened Gateways with an explicit `plugins.allow` list, add `"clawback"` to `plugins.allow` first.)*
+*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.11.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`. Note: on fresh OpenClaw installs `plugins.allow` is unset so 1-click Add works out of the box; on allowlist-hardened Gateways with an explicit `plugins.allow` list, add `"clawback"` to `plugins.allow` first.)*
 
 Once installed, Clawback opens an adaptive OpenClaw **Web preview** / Portal link directly inside chat (adapting automatically to Tailscale HTTPS, private ingress, LAN TLS, or localhost) and mints a single-use 2-minute unlock code on demand via `clawback_unlock_code` — no terminal required. Optional CLI helpers (`openclaw clawback status`, `openclaw clawback open`, `openclaw clawback token`) remain available for terminal workflows.
 
