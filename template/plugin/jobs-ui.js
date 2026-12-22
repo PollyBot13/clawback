@@ -1,14 +1,26 @@
-// Global top Background Activity Status Bar (#jobs-bar).
-// Hidden when empty (zero noise at rest); surfaces running OpenClaw turns and clickable
-// completion links across the entire app, surviving tab, case, and repository navigation.
+// Global floating bottom Background Activity Status Bar (#jobs-bar).
+// Hidden when empty (zero noise at rest); floats cleanly at the bottom of the viewport with
+// dynamic bottom clearance so it never obscures the last elements of a scrolled page.
 import {button,el,notice,request} from './view.js'
 
 let host=null
 let pollTimer=null
+let resizeObs=null
 let expanded=false
 let lastJobs=[]
 let knownRunning=new Set()
 let hooks={onJobCompleted:null,onNavigateJob:null}
+
+function syncBodyClearance(){
+  if(!host||host.hidden){
+    document.body.classList.remove('has-jobs-bar')
+    document.documentElement.style.removeProperty('--jobs-bar-offset')
+    return
+  }
+  document.body.classList.add('has-jobs-bar')
+  const h=Math.ceil(host.getBoundingClientRect().height)
+  if(h>0)document.documentElement.style.setProperty('--jobs-bar-offset',(h+12)+'px')
+}
 
 function fmtElapsed(ms){
   const s=Math.max(0,Math.round((Number(ms)||0)/1000))
@@ -50,6 +62,7 @@ function paint(){
   if(!lastJobs.length){
     host.hidden=true
     expanded=false
+    syncBodyClearance()
     return
   }
   host.hidden=false
@@ -57,6 +70,51 @@ function paint(){
   const running=lastJobs.filter(j=>j.status==='running')
   const done=lastJobs.filter(j=>j.status==='done')
   const failed=lastJobs.filter(j=>j.status==='error')
+
+  if(expanded){
+    const list=el(inner,'div',null,'jobs-list')
+    for(const j of lastJobs){
+      const item=el(list,'div',null,'job-item job-item-'+j.status)
+      const mainCol=el(item,'div',null,'job-item-main')
+      const headLine=el(mainCol,'div',null,'job-item-head')
+      el(headLine,'span','','jobs-dot jobs-dot-'+j.status)
+      if(j.repo)el(headLine,'span',j.repo,'job-repo-tag')
+      if(j.status==='done'&&j.href){
+        const a=el(headLine,'button',j.title+' →','inline-action job-link')
+        a.type='button'
+        a.onclick=()=>{expanded=false;paint();openJobTarget(j)}
+      }else{
+        el(headLine,'strong',j.title)
+      }
+      el(headLine,'span',fmtElapsed(j.durationMs),'job-elapsed')
+      const subText=j.status==='running'?j.stage:j.status==='error'?j.error:j.summary
+      if(subText)el(mainCol,'div',subText,'job-item-sub')
+      const actCol=el(item,'div',null,'job-item-actions')
+      if(j.status==='running'){
+        button(actCol,'Cancel',async()=>{
+          const res=await request('/jobs/cancel',{id:j.id})
+          lastJobs=res.jobs||[]
+          paint()
+        },'inline-action')
+      }else{
+        if(j.status==='error'&&j.canRetry){
+          button(actCol,'Retry',async()=>{
+            const res=await request('/jobs/retry',{id:j.id})
+            if(res?.job){
+              knownRunning.add(res.job.id)
+              notice.textContent='Retrying in background…'
+            }
+            await refreshJobs()
+          },'inline-action')
+        }
+        button(actCol,'Dismiss',async()=>{
+          const res=await request('/jobs/dismiss',{id:j.id})
+          lastJobs=res.jobs||[]
+          paint()
+        },'inline-action')
+      }
+    }
+  }
 
   const row=el(inner,'div',null,'jobs-summary-row')
   const left=el(row,'div',null,'jobs-summary-left')
@@ -103,7 +161,7 @@ function paint(){
   }
 
   const right=el(row,'div',null,'jobs-summary-right')
-  const detBtn=button(right,(expanded?'Hide':'Activity')+' ('+lastJobs.length+') ▾',()=>{
+  const detBtn=button(right,expanded?'Hide ('+lastJobs.length+') ▾':'Activity ('+lastJobs.length+') ▴',()=>{
     expanded=!expanded
     paint()
   },'inline-action')
@@ -116,50 +174,8 @@ function paint(){
     },'inline-action')
   }
 
-  if(expanded){
-    const list=el(inner,'div',null,'jobs-list')
-    for(const j of lastJobs){
-      const item=el(list,'div',null,'job-item job-item-'+j.status)
-      const mainCol=el(item,'div',null,'job-item-main')
-      const headLine=el(mainCol,'div',null,'job-item-head')
-      el(headLine,'span','','jobs-dot jobs-dot-'+j.status)
-      if(j.repo)el(headLine,'span',j.repo,'job-repo-tag')
-      if(j.status==='done'&&j.href){
-        const a=el(headLine,'button',j.title+' →','inline-action job-link')
-        a.type='button'
-        a.onclick=()=>{expanded=false;paint();openJobTarget(j)}
-      }else{
-        el(headLine,'strong',j.title)
-      }
-      el(headLine,'span',fmtElapsed(j.durationMs),'job-elapsed')
-      const subText=j.status==='running'?j.stage:j.status==='error'?j.error:j.summary
-      if(subText)el(mainCol,'div',subText,'job-item-sub')
-      const actCol=el(item,'div',null,'job-item-actions')
-      if(j.status==='running'){
-        button(actCol,'Cancel',async()=>{
-          const res=await request('/jobs/cancel',{id:j.id})
-          lastJobs=res.jobs||[]
-          paint()
-        },'inline-action')
-      }else{
-        if(j.status==='error'&&j.canRetry){
-          button(actCol,'Retry',async()=>{
-            const res=await request('/jobs/retry',{id:j.id})
-            if(res?.job){
-              knownRunning.add(res.job.id)
-              notice.textContent='Retrying in background…'
-            }
-            await refreshJobs()
-          },'inline-action')
-        }
-        button(actCol,'Dismiss',async()=>{
-          const res=await request('/jobs/dismiss',{id:j.id})
-          lastJobs=res.jobs||[]
-          paint()
-        },'inline-action')
-      }
-    }
-  }
+  syncBodyClearance()
+  requestAnimationFrame(syncBodyClearance)
 }
 
 export async function refreshJobs(){
@@ -193,8 +209,8 @@ export async function startBackgroundJob(payload){
     paint()
     schedulePoll(true)
     notice.textContent=res.deduped
-      ?'Already running in background — watch status above.'
-      :'Started in background — keep working; click the status bar above when ready.'
+      ?'Already running in background — watch status below.'
+      :'Started in background — keep working; click the status bar below when ready.'
   }
   return res
 }
@@ -209,7 +225,14 @@ export function initJobsBar({onJobCompleted=null,onNavigateJob=null}={}){
   if(!host)return
   if(['/example/','/practice/'].includes(location.pathname)){
     host.hidden=true
+    syncBodyClearance()
     return
   }
+  if(typeof ResizeObserver!=='undefined'){
+    if(resizeObs)resizeObs.disconnect()
+    resizeObs=new ResizeObserver(()=>syncBodyClearance())
+    resizeObs.observe(host)
+  }
+  window.addEventListener('resize',syncBodyClearance)
   refreshJobs()
 }
