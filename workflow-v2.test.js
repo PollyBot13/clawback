@@ -2868,3 +2868,82 @@ test('v1.0.7 security: Portal enforces application-layer auth + CSRF + exact ori
   assert.equal(afterManual.source,'manual')
   assert.equal(afterManual.sandbox,undefined,'Manual edits must detach prior OpenShell enforcement evidence')
 })
+
+test('v1.0.8 security: Follow-up replySingleThread and all PR execution paths fail closed on PR head drift, missing saved head, or failed PR lookup with zero GitHub writes',async t=>{
+  const {verifyPrRevisionPreflight}=await import('./template/plugin/execute.js')
+
+  // 1. Direct preflight unit coverage: missing saved head, failed lookup, missing live head, drifted head, matching head
+  const missingSaved=await verifyPrRevisionPreflight({repo,prNumber:2,expectedHead:'',reader:async()=>({head:{sha:headA}})})
+  assert.equal(missingSaved.ok,false)
+  assert.equal(missingSaved.code,'missing_saved_head')
+
+  const lookupErr=await verifyPrRevisionPreflight({repo,prNumber:2,expectedHead:headA,reader:async()=>{throw Error('503 upstream')}})
+  assert.equal(lookupErr.ok,false)
+  assert.equal(lookupErr.code,'pr_lookup_failed')
+
+  const missingLive=await verifyPrRevisionPreflight({repo,prNumber:2,expectedHead:headA,reader:async()=>({head:{}})})
+  assert.equal(missingLive.ok,false)
+  assert.equal(missingLive.code,'missing_live_head')
+
+  const drifted=await verifyPrRevisionPreflight({repo,prNumber:2,expectedHead:headA,reader:async()=>({head:{sha:headB}})})
+  assert.equal(drifted.ok,false)
+  assert.equal(drifted.code,'head_drifted')
+  assert.equal(drifted.expected,headA)
+  assert.equal(drifted.live,headB)
+
+  const okRev=await verifyPrRevisionPreflight({repo,prNumber:2,expectedHead:headA,reader:async()=>({head:{sha:headA}})})
+  assert.equal(okRev.ok,true)
+  assert.equal(okRev.code,'verified')
+
+  // 2. End-to-end Follow-up replyThread on a standalone PR blocks on head drift, failed PR lookup, and missing saved head with ZERO GitHub writes
+  const dir=mkdtempSync(join(tmpdir(),'clawback-v108-drift-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const feed=makeFeed()
+  const writer=await privateWriter(repo,{readApi:feed.reader,writeApi:feed.writeApi})
+  const db=desk(dir,{reader:feed.reader,writer,privateRepo:repo})
+  t.after(()=>db.close())
+  await db.load({repo,limit:3,includePRs:true})
+
+  const prRow=db.list().inbox.find(r=>r.packet.id===2)
+  assert.equal(prRow.packet.head,headA)
+  const recorded=await db.record({
+    maintainer:true,
+    key:prRow.packet.key,
+    version:prRow.version,
+    action:'Keep open',
+    reason:'Waiting for verification.',
+    due:'2027-01-01'
+  })
+  const writesBefore=feed.writes.length
+
+  // Case A: PR head drifts on GitHub before /thread/reply close -> MUST block with ZERO comment or close writes!
+  feed.prHeads.set(2,headB)
+  const driftedRes=await db.replyThread({key:recorded.packet.key,version:recorded.version,body:'Closing now.',close:true})
+  assert.equal(driftedRes.execution.status,'blocked')
+  assert.equal(driftedRes.execution.drift.code,'head_drifted')
+  assert.equal(driftedRes.execution.drift.expected,headA)
+  assert.equal(driftedRes.execution.drift.live,headB)
+  assert.equal(feed.writes.length,writesBefore,'Blocked drifted PR follow-up must issue neither comments nor closure')
+  assert.equal(feed.issues.get(2).state,'open')
+
+  // Case B: PR lookup fails -> MUST fail closed with ZERO writes!
+  const failingReader=async path=>{
+    if(path.includes('/pulls/2'))throw Error('502 Bad Gateway')
+    return feed.reader(path)
+  }
+  const failLookupRes=await db.replyThread(
+    {key:driftedRes.packet.key,version:driftedRes.version,body:'Closing now.',close:true},
+    {reader:failingReader}
+  )
+  assert.equal(failLookupRes.execution.status,'blocked')
+  assert.equal(failLookupRes.execution.drift.code,'pr_lookup_failed')
+  assert.equal(feed.writes.length,writesBefore)
+  assert.equal(feed.issues.get(2).state,'open')
+
+  // Case C: Unchanged head SHA succeeds cleanly and closes the PR!
+  feed.prHeads.set(2,headA)
+  const okClose=await db.replyThread({key:failLookupRes.packet.key,version:failLookupRes.version,body:'Verified unchanged head — closing now.',close:true})
+  assert.equal(okClose.execution.status,'closed')
+  assert.equal(feed.issues.get(2).state,'closed')
+  assert.equal(feed.writes.length,writesBefore+2)
+})

@@ -1088,6 +1088,10 @@ function threadFollowUp(row){
         const updated=await request('/thread/reply',{...identity(row),body:area.value,close:isClose,closeReason})
         if(n!==turn())return
         notice.textContent=updated.execution?.note||(isClose?'Closed.':'Reply sent.')
+        if(updated.execution?.status==='blocked'){
+          await render(true)
+          return
+        }
       }
       if(n!==turn())return
       if(intent==='reply'||intent==='mark_sent'){

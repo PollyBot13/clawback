@@ -10,7 +10,7 @@ Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk 
 
 ---
 
-## Key Capabilities (`v1.0.7`)
+## Key Capabilities (`v1.0.8`)
 
 - **Zero-Friction Gateway-Managed Onboarding:** Installing the Agent Template or plugin automatically starts the local Decision Desk (`127.0.0.1:4318`) whenever the OpenClaw Gateway runs, shares `<stateDir>/clawback` automatically with the `clawback` agent, trusts `gateway.controlUi.allowedOrigins` (including Tailscale ephemeral Portal ports), provides `openclaw clawback` (`status` / `start` / `open`), and greets new maintainers with a clean `BOOTSTRAP.md` opening message + single-screen **Welcome** flow (live `gh`/model/agent readiness checks, 1-click **Connect & scan**, and 1-click **Try `openclaw/openclaw` (Dry run)**).
 - **Multi-Repo Decision Desk:** Connect and switch between multiple GitHub repositories in one Portal, each with an isolated SQLite register (`<stateDir>/clawback/repos/<slug>/queue.sqlite`), plus optional single-repo pinned mode (`CLAWBACK_PRIVATE_REPO` / `--repo`).
@@ -90,7 +90,7 @@ openclaw templates add @pollybot13/clawback --accept-capabilities
 openclaw gateway restart
 openclaw clawback open
 ```
-*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.7.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`.)*
+*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.8.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`.)*
 
 Once installed and the Gateway is running, Clawback automatically starts its local Decision Desk at `http://127.0.0.1:4318` (and works directly through **OpenClaw Control UI → Portals** over localhost or Tailscale without setting `PUBLIC_URL`), sharing `<stateDir>/clawback` with the `clawback` agent. Use `openclaw clawback status` to verify Portal health, `gh` auth, and OpenClaw model readiness.
 

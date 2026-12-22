@@ -358,6 +358,61 @@ function buildVerifiedCommentStep(verified,intent){
   }
 }
 
+// Centralized fail-closed PR head-SHA drift preflight shared across all primary execution,
+// Follow-up reply/closure, and scope-split PR write paths. Blocks when saved head is missing,
+// PR lookup fails, live head is unavailable, or live head differs from the reviewed head.
+export async function verifyPrRevisionPreflight({repo,prNumber,expectedHead,reader,operationId=null,mode='live',log}){
+  const savedHead=typeof expectedHead==='string'?expectedHead.trim():''
+  if(!savedHead){
+    log?.({operationId,mode,source:'github',action:'Blocked write: PR #'+prNumber+' missing saved reviewed head SHA',target:'#'+prNumber,effect:'failed',status:'blocked'})
+    return {
+      ok:false,
+      code:'missing_saved_head',
+      expected:null,
+      live:null,
+      note:'PR #'+prNumber+' has no saved reviewed head SHA. Refresh and re-review before replying or closing.'
+    }
+  }
+  const tPr=Date.now()
+  let pr
+  try{
+    pr=await reader('repos/'+repo+'/pulls/'+prNumber)
+  }catch(err){
+    const msg=String(err?.message||err||'unknown error')
+    log?.({operationId,mode,source:'github',action:'Blocked write: could not verify PR #'+prNumber+' head SHA',target:'GET /pulls/'+prNumber,effect:'failed',status:'blocked',durationMs:Date.now()-tPr,detail:{error:msg.slice(0,180),expected:savedHead.slice(0,10)}})
+    return {
+      ok:false,
+      code:'pr_lookup_failed',
+      expected:savedHead,
+      live:null,
+      note:'Could not fetch live PR #'+prNumber+' head SHA ('+msg.slice(0,120)+'). Blocked until the current revision is verified.'
+    }
+  }
+  const liveHead=typeof pr?.head?.sha==='string'?pr.head.sha.trim():''
+  if(!liveHead){
+    log?.({operationId,mode,source:'github',action:'Blocked write: PR #'+prNumber+' live head SHA unavailable',target:'GET /pulls/'+prNumber,effect:'failed',status:'blocked',durationMs:Date.now()-tPr,detail:{expected:savedHead.slice(0,10)}})
+    return {
+      ok:false,
+      code:'missing_live_head',
+      expected:savedHead,
+      live:null,
+      note:'GitHub returned no live head SHA for PR #'+prNumber+'. Blocked until the current revision can be verified.'
+    }
+  }
+  log?.({operationId,mode,source:'github',action:'Verified PR #'+prNumber+' head SHA',target:'GET /pulls/'+prNumber,effect:'executed',status:'200',durationMs:Date.now()-tPr,detail:{head:liveHead.slice(0,10),expected:savedHead.slice(0,10)}})
+  if(liveHead!==savedHead){
+    log?.({operationId,mode,source:'github',action:'Blocked write: PR #'+prNumber+' head SHA drifted',target:'#'+prNumber,effect:'failed',status:'blocked',detail:{head:liveHead.slice(0,10),expected:savedHead.slice(0,10)}})
+    return {
+      ok:false,
+      code:'head_drifted',
+      expected:savedHead,
+      live:liveHead,
+      note:'PR head changed on GitHub ('+liveHead.slice(0,10)+' ≠ '+savedHead.slice(0,10)+'). Re-review before acting.'
+    }
+  }
+  return {ok:true,code:'verified',expected:savedHead,live:liveHead,note:''}
+}
+
 // Preflight gate + durable idempotent execution for one thread in a saved shared decision.
 export async function executeDecisionRow(store,{entry,key,close,closeReason,body,dryRun=false,simulate=false,operationId=null},{reader,writer,markClosed,log,expectedAuthor=null}){
   const index=entry.group.items.findIndex(i=>i.key===key)
@@ -398,16 +453,13 @@ export async function executeDecisionRow(store,{entry,key,close,closeReason,body
     log?.({operationId,mode,source:'github',action:'Blocked write on locked '+item.type+' #'+item.id,target:'#'+item.id,effect:'failed',status:'blocked',detail:{reason:'locked'}})
     return dryRun?{dryRun:true,blocked:true,receipt:blocked,planned:[]}:{receipt:saveReceipt(store,blocked)}
   }
-  if(item.type==='PR'&&item.head){
-    const tPr=Date.now()
-    const pr=await reader('repos/'+repo+'/pulls/'+item.id)
-    log?.({operationId,mode,source:'github',action:'Verified PR #'+item.id+' head SHA',target:'GET /pulls/'+item.id,effect:'executed',status:'200',durationMs:Date.now()-tPr,detail:{head:pr.head?.sha?.slice(0,10),expected:item.head.slice(0,10)}})
-    if(pr.head?.sha&&pr.head.sha!==item.head){
+  if(item.type==='PR'){
+    const rev=await verifyPrRevisionPreflight({repo,prNumber:item.id,expectedHead:item.head,reader,operationId,mode,log})
+    if(!rev.ok){
       const blocked={id,decisionId:entry.id,key:item.key,action:row.action,status:'blocked',mode:dryRun||simulate?'dry_run':'github',
-        steps,attempts:(existing?.attempts||0)+1,at:now(),note:'PR head changed on GitHub ('+pr.head.sha.slice(0,10)+' ≠ '+item.head.slice(0,10)+'). Re-review before acting.',
-        drift:{expected:item.head,live:pr.head.sha},
+        steps,attempts:(existing?.attempts||0)+1,at:now(),note:rev.note,
+        drift:{expected:rev.expected,live:rev.live,code:rev.code},
         lastAttempt:{reply:replyText,close:shouldClose,closeReason:stateReason}}
-      log?.({operationId,mode,source:'github',action:'Blocked write: PR #'+item.id+' head SHA drifted',target:'#'+item.id,effect:'failed',status:'blocked',detail:{head:pr.head.sha.slice(0,10),expected:item.head.slice(0,10)}})
       return dryRun?{dryRun:true,blocked:true,receipt:blocked,planned:[]}:{receipt:saveReceipt(store,blocked)}
     }
   }
@@ -749,13 +801,10 @@ export async function executeSingleThread({row,close,closeReason,dryRun=false,si
     log?.({operationId,mode,source:'github',action:'Blocked write on locked #' +p.id,target:'#'+p.id,effect:'failed',status:'blocked'})
     return dryRun?{dryRun:true,blocked:true,execution:row.execution,planned:[]}:saveRow(row)
   }
-  if(p.type==='PR'&&p.head){
-    const tPr=Date.now()
-    const pr=await reader('repos/'+p.repo+'/pulls/'+p.id)
-    log?.({operationId,mode,source:'github',action:'Verified PR #'+p.id+' head SHA',target:'GET /pulls/'+p.id,effect:'executed',status:'200',durationMs:Date.now()-tPr,detail:{head:pr.head?.sha?.slice(0,10),expected:p.head.slice(0,10)}})
-    if(pr.head?.sha&&pr.head.sha!==p.head){
-      row.execution={id:d.id,status:'blocked',mode:dryRun||simulate?'dry_run':'github',steps,attempts:(existing?.attempts||0)+1,at:now(),note:'PR head changed on GitHub ('+pr.head.sha.slice(0,10)+' ≠ '+p.head.slice(0,10)+'). Re-review before acting.'}
-      log?.({operationId,mode,source:'github',action:'Blocked write: PR #'+p.id+' head SHA drifted',target:'#'+p.id,effect:'failed',status:'blocked'})
+  if(p.type==='PR'){
+    const rev=await verifyPrRevisionPreflight({repo:p.repo,prNumber:p.id,expectedHead:p.head,reader,operationId,mode,log})
+    if(!rev.ok){
+      row.execution={id:d.id,status:'blocked',mode:dryRun||simulate?'dry_run':'github',steps,attempts:(existing?.attempts||0)+1,at:now(),note:rev.note,drift:{expected:rev.expected,live:rev.live,code:rev.code}}
       return dryRun?{dryRun:true,blocked:true,execution:row.execution,planned:[]}:saveRow(row)
     }
   }
@@ -985,6 +1034,24 @@ export async function replySingleThread({row,body,close=false,closeReason='compl
   log?.({operationId,mode,source:'github',action:'Preflight check verified '+(p.type||'Issue')+' #'+p.id+' ('+fresh.state+')',target:'GET /issues/'+p.id,effect:'executed',status:'200',durationMs:Date.now()-t0,detail:{state:fresh.state,locked:Boolean(fresh.locked)}})
   if(fresh.number!==p.id||!!fresh.pull_request!==(p.type==='PR'))throw Error('GitHub thread identity mismatch for #'+p.id+'.')
   if(fresh.locked)throw Error('Discussion is locked on GitHub.')
+  if(p.type==='PR'){
+    const rev=await verifyPrRevisionPreflight({repo:p.repo,prNumber:p.id,expectedHead:p.head,reader,operationId,mode,log})
+    if(!rev.ok){
+      row.execution={
+        id:d.id,
+        status:'blocked',
+        mode:simulate?'dry_run':'github',
+        steps:structuredClone(row.execution?.steps||{}),
+        replies:[...(row.execution?.replies||[])],
+        latestReply:row.execution?.latestReply||null,
+        attempts:(row.execution?.attempts||0)+1,
+        at:now(),
+        note:rev.note,
+        drift:{expected:rev.expected,live:rev.live,code:rev.code}
+      }
+      return saveRow(row)
+    }
+  }
   if(simulate){
     const ts=now()
     const steps=structuredClone(row.execution?.steps||{})
@@ -1180,6 +1247,10 @@ export async function executeSplitScope({row,title,body,parentReply,closeParent=
     throw Error('GitHub thread identity mismatch for #'+p.id+'.')
   }
   if(fresh.locked)throw Error('Parent thread #'+p.id+' is locked on GitHub.')
+  if(p.type==='PR'){
+    const rev=await verifyPrRevisionPreflight({repo:p.repo,prNumber:p.id,expectedHead:p.head,reader,mode:simulate?'dry_run':'live'})
+    if(!rev.ok)throw Error(rev.note)
+  }
 
   const ts=now()
   const existingSteps=structuredClone(row.execution?.steps||{})
@@ -1369,6 +1440,10 @@ export async function executeGroupSplitScope(
         throw Error('GitHub thread identity mismatch for #'+item.id+'.')
       }
       if((linkSources||closeSources)&&fresh.locked)throw Error('Thread #'+item.id+' is locked on GitHub.')
+      if((linkSources||closeSources)&&item.type==='PR'){
+        const rev=await verifyPrRevisionPreflight({repo,prNumber:item.id,expectedHead:item.head,reader,mode:simulate?'dry_run':'live'})
+        if(!rev.ok)throw Error(rev.note)
+      }
       freshMap.set(item.key,fresh)
     }
   }
