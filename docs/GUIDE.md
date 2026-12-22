@@ -59,9 +59,9 @@ flowchart LR
 
 | Path | Best For | GitHub Writes | How to Start |
 |---|---|---|---|
-| **Practice Sandbox** | Learning the desk in 2 minutes with zero credentials | None (100% local fixture) | Open `/practice/#home` or click **Try two decisions →** in **Settings** |
-| **Upstream Simulation Mode** | Triaging a large public repo like `openclaw/openclaw` safely | **Blocked automatically** (`Simulation mode`, live read-only preflight `GET`s only) | In **Settings**, enter `openclaw/openclaw` and click **Connect → Scan issues & PRs** |
-| **Guarded LIVE Mode** | Maintaining your own repository or private test lab | **Gated behind explicit Live Confirm Bar** + lock check + PR head-SHA drift guard | Connect a write-capable repo; toggle **Execution mode** in **Settings** (you can switch back to Simulation anytime) |
+| **Practice Sandbox** | Learning the desk in 2 minutes with zero credentials | None (100% local fixture) | Click **Try two decisions →** or **Offline practice sandbox** on the first-run **Welcome** screen (or `/practice/#home`) |
+| **Upstream Simulation Mode** | Triaging a large public repo like `openclaw/openclaw` safely | **Blocked automatically** (`Simulation mode`, live read-only preflight `GET`s only) | Click **Try `openclaw/openclaw` (Simulation)** on the **Welcome** screen (1 click to connect & scan) |
+| **Guarded LIVE Mode** | Maintaining your own repository or private test lab | Starts in safe **Simulation first**; LIVE writes gated behind **Live Confirm Bar** + lock check + PR head-SHA drift guard | Enter `owner/repo` on **Welcome** and click **Connect & scan 5 threads**; enable Live writes in **Settings** whenever ready |
 
 ---
 
@@ -286,22 +286,22 @@ When installed as an OpenClaw Gateway Code Plugin (`openclaw plugins install cla
 
 ---
 
-## 7. Running Behind OpenClaw Portals & Tailscale
+## 7. Gateway-Managed Portal, CLI & OpenClaw Portals / Tailscale
 
-Clawback's Portal server (`template/plugin/portal.js`) binds strictly to loopback (`127.0.0.1:<PORT>`) and enforces strict `Host` and `Origin` CSRF checks on every `POST` request.
+When installed via the Agent Template (`openclaw templates add ./clawback/template --accept-capabilities`) or Code Plugin, Clawback runs as a **Gateway-managed background service**:
 
-When you access Clawback remotely through **OpenClaw Control UI → Portals** (for example over Tailscale HTTPS at `https://<your-host>.ts.net:<ephemeral-port>`), set these two environment variables when launching `portal.js`:
+- Automatically starts on `127.0.0.1:4318` whenever the OpenClaw Gateway runs (configured via `plugins.entries.clawback.config.autoStartPortal` and `portalPort`).
+- Shares `<OPENCLAW_STATE_DIR>/clawback` automatically between the Portal and your `clawback` agent tools (`clawback_queue`, `clawback_recall`, `clawback_link_pr`).
+- Automatically trusts origins listed in `gateway.controlUi.allowedOrigins` (including ephemeral Tailscale Portal ports like `https://<host>.ts.net:64016`) while still blocking third-party origins with `HTTP 403`.
+- Includes the built-in **`openclaw clawback`** CLI:
 
 ```bash
-PORT=4318 \
-CLAWBACK_DIR="$HOME/.openclaw/clawback" \
-PUBLIC_URL="https://<your-host>.ts.net" \
-CLAWBACK_CONTROL_URL="https://<your-host>.ts.net:8444/" \
-node template/plugin/portal.js
+openclaw clawback status          # Check Portal health, gh auth, AI model & connected repos
+openclaw clawback open            # Open the running Decision Desk in your browser
+openclaw clawback start --open    # Run standalone (or add --repo owner/repo for pinned mode)
 ```
 
-- **`PUBLIC_URL`:** Permits browser `Origin` headers matching the exact configured scheme and hostname across **any** ephemeral port assigned by OpenClaw Portals (while still rejecting all third-party origins with `HTTP 403`).
-- **`CLAWBACK_CONTROL_URL`:** Ensures **Discuss in OpenClaw ↗**, **Open PR handoff chat ↗**, and **Open verify chat ↗** open your reachable Control UI URL rather than `127.0.0.1:18789`.
+For standalone runs outside the Gateway or custom Tailscale Control UI ports, you can still set `PORT`, `CLAWBACK_DIR`, `PUBLIC_URL`, and `CLAWBACK_CONTROL_URL` (or the matching keys under `plugins.entries.clawback.config`).
 
 ---
 

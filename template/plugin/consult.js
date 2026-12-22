@@ -25,12 +25,15 @@ const PROVIDER_LABELS={
 
 export const AUTO_MODEL=''
 
-export function detectInstalledAgent(agentId='clawback',{env=process.env,configPath}={}){
+export function detectInstalledAgent(agentId='clawback',{env=process.env,configPath,config=null,stateDir=''}={}){
   try{
-    const stateDir=env?.OPENCLAW_STATE_DIR||join(homedir(),'.openclaw')
-    const cfgPath=configPath||env?.OPENCLAW_CONFIG_PATH||join(stateDir,'openclaw.json')
-    if(!existsSync(cfgPath))return false
-    const cfg=JSON.parse(readFileSync(cfgPath,'utf8'))
+    let cfg=config
+    if(!cfg){
+      const resolvedState=String(stateDir||'').trim()||env?.OPENCLAW_STATE_DIR||join(homedir(),'.openclaw')
+      const cfgPath=configPath||env?.OPENCLAW_CONFIG_PATH||join(resolvedState,'openclaw.json')
+      if(!existsSync(cfgPath))return false
+      cfg=JSON.parse(readFileSync(cfgPath,'utf8'))
+    }
     if(cfg?.agents?.entries&&Object.prototype.hasOwnProperty.call(cfg.agents.entries,agentId))return true
     if(Array.isArray(cfg?.agents?.list)&&cfg.agents.list.some(a=>a?.id===agentId))return true
     return false
@@ -39,10 +42,10 @@ export function detectInstalledAgent(agentId='clawback',{env=process.env,configP
   }
 }
 
-export function resolveDefaultReviewAgent({env=process.env,configPath}={}){
+export function resolveDefaultReviewAgent({env=process.env,configPath,config=null,stateDir=''}={}){
   const explicit=typeof env?.CLAWBACK_REVIEW_AGENT==='string'?env.CLAWBACK_REVIEW_AGENT.trim():''
   if(explicit)return explicit
-  return detectInstalledAgent('clawback',{env,configPath})?'clawback':'main'
+  return detectInstalledAgent('clawback',{env,configPath,config,stateDir})?'clawback':'main'
 }
 
 export const defaultReviewAgent=resolveDefaultReviewAgent()

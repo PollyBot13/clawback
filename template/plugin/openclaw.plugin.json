@@ -3,12 +3,40 @@
   "name": "Clawback",
   "description": "Maintainer decision desk for GitHub issues & PRs: cluster related threads, compare policy options, verify against main, track Follow-up, and link superseding PRs.",
   "activation": {
-    "onStartup": true
+    "onStartup": true,
+    "onCommands": [
+      "clawback"
+    ]
   },
+  "cliCommands": [
+    {
+      "name": "clawback",
+      "description": "Manage the Clawback maintainer Decision Desk portal",
+      "hasSubcommands": true
+    }
+  ],
   "configSchema": {
     "type": "object",
     "properties": {
       "dataDir": {
+        "type": "string",
+        "minLength": 1
+      },
+      "autoStartPortal": {
+        "type": "boolean",
+        "default": true
+      },
+      "portalPort": {
+        "type": "integer",
+        "minimum": 1024,
+        "maximum": 65535,
+        "default": 4318
+      },
+      "controlUrl": {
+        "type": "string",
+        "minLength": 1
+      },
+      "publicUrl": {
         "type": "string",
         "minLength": 1
       }
@@ -18,7 +46,23 @@
   "uiHints": {
     "dataDir": {
       "label": "Data Directory",
-      "help": "Optional directory for the Clawback multi-repo SQLite register (defaults to <stateDir>/clawback). Set to match CLAWBACK_DIR when running a standalone Portal."
+      "help": "Optional directory for the Clawback multi-repo SQLite register (defaults to <stateDir>/clawback). Shared automatically between the Gateway plugin and Portal."
+    },
+    "autoStartPortal": {
+      "label": "Gateway-Managed Portal",
+      "help": "Automatically start the local Clawback Decision Desk HTTP server whenever the OpenClaw Gateway runs (default: true)."
+    },
+    "portalPort": {
+      "label": "Portal Port",
+      "help": "Loopback port for the Gateway-managed Clawback Decision Desk (default: 4318)."
+    },
+    "controlUrl": {
+      "label": "Control UI Base URL",
+      "help": "Optional token-free OpenClaw Control UI base URL for Discuss in OpenClaw and PR handoff chat links (defaults to http://127.0.0.1:<gateway.port>/)."
+    },
+    "publicUrl": {
+      "label": "Public Portal Origin",
+      "help": "Optional token-free public origin (e.g. https://<host>.ts.net) for Tailscale/OpenClaw Portals. Trusted origins in gateway.controlUi.allowedOrigins are also accepted automatically."
     }
   },
   "contracts": {

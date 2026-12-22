@@ -1,18 +1,197 @@
-import {join} from 'node:path'
+import {spawn} from 'node:child_process'
 import {orders,actions} from './queue.js'
+import {probeReadiness,resolveDefaultDataDir,startPortalServer} from './portal-server.js'
 import {createRepoManager} from './repos.js'
 
 const string={type:'string'}
+
+function openBrowserUrl(url){
+  const cmd=process.platform==='darwin'?'open':process.platform==='win32'?'cmd':'xdg-open'
+  const args=process.platform==='win32'?['/c','start','',url]:[url]
+  try{
+    const child=spawn(cmd,args,{detached:true,stdio:'ignore'})
+    child.unref()
+    return true
+  }catch{
+    return false
+  }
+}
+
+async function fetchLiveReadiness(port){
+  try{
+    const res=await fetch('http://127.0.0.1:'+port+'/readiness',{signal:AbortSignal.timeout(2500)})
+    if(!res.ok)return null
+    return await res.json()
+  }catch{
+    return null
+  }
+}
+
+function formatReadinessLines(r,{running}){
+  const lines=[]
+  lines.push('Clawback Decision Desk: '+(running
+    ?('RUNNING at '+r.portal.url+(r.portal.managedByGateway?' (Gateway-managed)':' (standalone)'))
+    :('not listening on '+r.portal.url)))
+  lines.push('  Data dir:    '+r.portal.dataDir)
+  lines.push('  GitHub CLI:  '+(r.gh?.authenticated?'OK · '+r.gh.message:'WARN · '+(r.gh?.message||'Not authenticated')))
+  lines.push('  AI model:    '+(r.model?.ready?'OK · '+r.model.message:'WARN · '+(r.model?.message||'No model detected')))
+  lines.push('  Agent:       '+(r.agent?.reviewAgent||'main')+(r.agent?.clawbackInstalled?' (clawback template installed)':' (plugin mode)'))
+  if(Number.isFinite(r.reposCount)){
+    lines.push('  Repos:       '+r.reposCount+(r.activeRepo?' (active: '+r.activeRepo+')':''))
+  }
+  return lines.join('\n')
+}
+
 export default {
   id:'clawback',name:'Clawback',
   register(api){
-    function resolveDataDir(){
+    function resolveDataDir(overrideStateDir=''){
       const configured=typeof api.pluginConfig?.dataDir==='string'?api.pluginConfig.dataDir.trim():''
-      if(configured)return configured
-      const envDir=typeof process.env.CLAWBACK_DIR==='string'?process.env.CLAWBACK_DIR.trim():''
-      if(envDir)return envDir
-      return join(api.runtime.state.resolveStateDir(process.env),'clawback')
+      const stateDir=overrideStateDir||api.runtime?.state?.resolveStateDir?.(process.env)||''
+      return resolveDefaultDataDir({explicitDir:configured,env:process.env,stateDir})
     }
+    function resolvePortalPort(explicitPort){
+      const parsed=Number(explicitPort||api.pluginConfig?.portalPort||process.env.CLAWBACK_PORTAL_PORT||process.env.PORT||4318)
+      return Number.isInteger(parsed)&&parsed>=1&&parsed<=65535?parsed:4318
+    }
+
+    if(typeof api.registerCli==='function'){
+      api.registerCli(({program})=>{
+      const cmd=program.command('clawback').description('Manage the Clawback maintainer Decision Desk portal')
+
+      const runStatus=async(opts={})=>{
+        const port=resolvePortalPort(opts.port)
+        const live=await fetchLiveReadiness(port)
+        if(live){
+          console.log(formatReadinessLines(live,{running:true}))
+          return
+        }
+        const dir=resolveDataDir()
+        const mgr=await createRepoManager(dir)
+        try{
+          const ready=await probeReadiness({
+            db:mgr.activeDesk(),
+            port,
+            dir,
+            reposCount:mgr.listRepos().length,
+            activeRepo:mgr.activeRepo()
+          })
+          console.log(formatReadinessLines(ready,{running:false}))
+          console.log('\nStart manually with `openclaw clawback start`, or restart the OpenClaw Gateway for automatic startup.')
+        }finally{mgr.close()}
+      }
+
+      cmd.action(async()=>{await runStatus({})})
+
+      cmd.command('status')
+        .description('Show Clawback portal status, GitHub CLI auth, AI model, and connected repos')
+        .option('-p, --port <port>','Portal port to check')
+        .action(runStatus)
+
+      cmd.command('start')
+        .description('Start the Clawback Decision Desk portal in the foreground')
+        .option('-p, --port <port>','Loopback port (default: 4318)')
+        .option('-d, --dir <path>','SQLite data directory (default: <stateDir>/clawback)')
+        .option('-r, --repo <owner/repo>','Optional single-repo pinned mode')
+        .option('--write','Enable live GitHub writes when used with --repo')
+        .option('--control-url <url>','Token-free OpenClaw Control UI base URL')
+        .option('--public-url <url>','Optional token-free public Portal origin (e.g. Tailscale HTTPS URL)')
+        .option('--open','Open the Decision Desk in your default browser once started')
+        .action(async opts=>{
+          const port=resolvePortalPort(opts.port)
+          const dir=opts.dir?String(opts.dir):resolveDataDir()
+          const handle=await startPortalServer({
+            port,
+            dir,
+            privateRepo:opts.repo||undefined,
+            sandboxWrite:Boolean(opts.write),
+            controlUrl:opts.controlUrl||api.pluginConfig?.controlUrl||undefined,
+            publicUrl:opts.publicUrl||api.pluginConfig?.publicUrl||undefined,
+            managedByGateway:false
+          })
+          console.log('Clawback Decision Desk listening on '+handle.url)
+          console.log('Data directory: '+handle.dir)
+          if(opts.repo)console.log('Pinned repository: '+opts.repo+(opts.write?' (LIVE writes enabled)':' (Simulation mode)'))
+          const live=await fetchLiveReadiness(handle.port)
+          if(live)console.log(formatReadinessLines(live,{running:true}))
+          if(opts.open)openBrowserUrl(handle.url)
+          await new Promise(resolve=>{
+            const stop=async()=>{
+              await handle.close()
+              resolve()
+            }
+            process.once('SIGINT',stop)
+            process.once('SIGTERM',stop)
+          })
+        })
+
+      cmd.command('open')
+        .description('Open the running Clawback Decision Desk in your browser')
+        .option('-p, --port <port>','Portal port (default: 4318)')
+        .action(async opts=>{
+          const port=resolvePortalPort(opts.port)
+          const url='http://127.0.0.1:'+port+'/'
+          const live=await fetchLiveReadiness(port)
+          if(!live){
+            console.error('Clawback portal is not listening on '+url)
+            console.error('Run `openclaw clawback start --open` or start the OpenClaw Gateway.')
+            process.exitCode=1
+            return
+          }
+          const opened=openBrowserUrl(url)
+          console.log((opened?'Opened ':'Open ')+url)
+        })
+    },{
+      descriptors:[{
+        name:'clawback',
+        description:'Manage the Clawback maintainer Decision Desk portal',
+        hasSubcommands:true
+      }]
+    })
+    }
+
+    if(api.registrationMode==='cli-metadata')return
+
+    let managedPortal=null
+    if(typeof api.registerService==='function'){
+      api.registerService({
+      id:'clawback-portal',
+      async start(ctx){
+        if(api.pluginConfig?.autoStartPortal===false||process.env.CLAWBACK_AUTO_START_PORTAL==='0'){
+          ctx.logger?.info?.('Clawback Gateway-managed portal disabled by config.')
+          return
+        }
+        const port=resolvePortalPort()
+        const dir=resolveDataDir(ctx.stateDir)
+        try{
+          managedPortal=await startPortalServer({
+            port,
+            dir,
+            stateDir:ctx.stateDir,
+            controlUrl:api.pluginConfig?.controlUrl||undefined,
+            publicUrl:api.pluginConfig?.publicUrl||undefined,
+            gatewayConfig:ctx.config,
+            managedByGateway:true,
+            logger:ctx.logger
+          })
+          ctx.logger?.info?.('Clawback Decision Desk ready at '+managedPortal.url+' (data: '+managedPortal.dir+')')
+        }catch(err){
+          if(err?.code==='EADDRINUSE'){
+            ctx.logger?.info?.('Clawback portal port '+port+' already in use; leaving existing instance running.')
+            return
+          }
+          ctx.logger?.warn?.('Clawback portal failed to start: '+(err?.message||err))
+        }
+      },
+      async stop(){
+        if(!managedPortal)return
+        const handle=managedPortal
+        managedPortal=null
+        await handle.close()
+      }
+    })
+    }
+
     async function use(repo,fn,{allowActiveFallback=false}={}){
       const mgr=await createRepoManager(resolveDataDir())
       try{

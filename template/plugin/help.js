@@ -31,7 +31,7 @@ function addArrowDef(svg,id,color){
   svgNode(marker,'path',{d:'M 0 1.2 L 9.5 5 L 0 8.8 z',fill:color})
 }
 
-function buildSimpleWorkflowSvg(){
+export function buildSimpleWorkflowSvg(){
   const svg=svgNode(null,'svg',{viewBox:'0 0 1040 230',class:'help-svg',role:'img','aria-label':'Simplified 5-step Clawback maintainer workflow'})
   addArrowDef(svg,'arr-muted','var(--muted)')
   addArrowDef(svg,'arr-accent','var(--accent)')
@@ -469,9 +469,9 @@ export function renderHelpPage(state){
     el(tr,'td',scope)
   }
 
-  el(toolSec,'h3','Running behind OpenClaw Portals or Tailscale')
-  el(toolSec,'p','Set PUBLIC_URL to your Tailscale or proxy host (any ephemeral OpenClaw Portal port on that host is permitted automatically) and CLAWBACK_CONTROL_URL to your reachable Control UI URL:','note')
-  el(toolSec,'pre','PORT=4318 \\\nCLAWBACK_DIR="$HOME/.openclaw/clawback" \\\nPUBLIC_URL="https://<your-host>.ts.net" \\\nCLAWBACK_CONTROL_URL="https://<your-host>.ts.net:8444/" \\\nnode template/plugin/portal.js')
+  el(toolSec,'h3','Gateway-managed Portal & OpenClaw Portals / Tailscale')
+  el(toolSec,'p','When installed as an OpenClaw Agent Template or plugin, Clawback automatically starts its local Portal alongside the OpenClaw Gateway on port 4318, shares <stateDir>/clawback with your clawback agent, and automatically trusts origins in gateway.controlUi.allowedOrigins (including Tailscale ephemeral Portal ports). Use the built-in CLI anytime:','note')
+  el(toolSec,'pre','openclaw clawback status\nopenclaw clawback open\n# Or run a standalone / pinned desk manually:\nopenclaw clawback start --port 4318 --open')
 
   // ---- 5. Rate Limits & Troubleshooting ----
   const trSec=el(shell,'section',null,'panel')

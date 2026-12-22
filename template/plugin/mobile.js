@@ -1,14 +1,15 @@
-import {renderUnifiedAdviceCard} from './advice-ui.js'
+import {appendInlineMarkdown,renderUnifiedAdviceCard} from './advice-ui.js'
 import {draftCopy} from './brief.js'
 import {editor} from './editor.js'
 import {clearGroupEdit,counters,dashboard,evidence,followPicker,followQueue,joinControl,nextFollowUpHref,picker,savedCard,savedCase,savedPicker,selectGroupChoice,threadFollowRoute} from './dashboard.js'
 import {followUpCard,followUpCase,renderMulticolorProgress} from './followup.js'
 import {renderHelpPage} from './help.js'
-import {hasRunningJobs,initJobsBar,refreshJobs} from './jobs-ui.js'
+import {hasRunningJobs,initJobsBar,refreshJobs,startBackgroundJob} from './jobs-ui.js'
 import {renderLogPage} from './log.js'
 import {renderModelPicker} from './model-picker.js'
 import {recallDecisions} from './recall.js'
 import {getThemeSelection,initTheme,reloadCustomThemeCss,setThemeSelection,syncThemeFromServer} from './theme.js'
+import {renderWelcome} from './welcome.js'
 import {closeReasonNeedsRef,closeReasonToGithubState,closureReplyFor,formatCloseReason,leads,normalizeCloseRef,pending,protections,recommendedLead} from './workflow.js'
 import {advance,button,caseRoute,count,decisionRoute,details,el,field,heading,identity,link,main,notice,patchRoute,prChatButton,prSession,renderThreadBadge,request,reviewChatButton,stamp,threadLabel,turn} from './view.js'
 
@@ -137,7 +138,9 @@ function settings(){
       }
     }
   }
-  const repoLabel=el(panel,'label',!pinned&&repoList.length?'Add or connect GitHub repository':'GitHub repository')
+  const repoLabelWrap=el(panel,'div',null,'repo-label-row')
+  const repoLabel=el(repoLabelWrap,'label',!pinned&&repoList.length?'Add or connect GitHub repository':'GitHub repository')
+  if(pinned)el(repoLabelWrap,'span','Pinned','pill-earned pill-earned-warn')
   const repoRow=el(panel,'div',null,'repo-connect-row')
   const repo=el(repoRow,'input')
   repo.id='field-github-repo'
@@ -146,6 +149,8 @@ function settings(){
   repo.placeholder='owner/repository or https://github.com/owner/repo'
   if(pinned){
     repo.readOnly=true
+    repo.setAttribute('aria-readonly','true')
+    repo.classList.add('is-pinned')
     repo.title='Pinned to '+pinned
   }
   const connectStatus=el(panel,'p',null,'connect-status')
@@ -167,20 +172,26 @@ function settings(){
     connectStatus.className='connect-status note'
     connectStatus.textContent='Connect any GitHub repo via gh. Read-only repos (such as openclaw/openclaw) automatically run in Simulation mode with zero GitHub writes.'
   }
+  if(pinned){
+    el(panel,'p','Single-repo pinned portal (CLAWBACK_PRIVATE_REPO). Start an unpinned portal to connect and switch between multiple repositories.','note pinned-hint')
+  }
   const execSel=field(panel,'Execution mode',state.trainingMode?'dry-run':'live',{
     live:'Live GitHub writes (post replies & close)',
     'dry-run':'Simulation mode (read-only GitHub — no writes)'
   })
   const execNote=el(panel,'p','','note')
   const syncExecUi=()=>{
+    const hasRepo=Boolean(state.settings?.connectedRepo?.repo||pinned)
     const readOnly=Boolean(state.settings?.connectedRepo&&!state.settings.connectedRepo.permissions?.push)
     execSel.value=state.trainingMode?'dry-run':'live'
     execSel.disabled=readOnly
     execNote.textContent=readOnly
       ?'Read-only GitHub permissions on '+state.settings.connectedRepo.repo+' — Simulation mode is enforced so nothing can be posted or closed on GitHub.'
-      :state.trainingMode
-        ?'Simulation mode is active: full workflow runs locally with live GitHub preflight checks and zero GitHub writes.'
-        :'Live writes enabled for '+((state.settings?.connectedRepo?.repo)||pinned||'this repository')+'.'
+      :!hasRepo
+        ?'Read-only repos automatically run in Simulation mode. Write-capable repos can switch between Simulation and Live once connected.'
+        :state.trainingMode
+          ?'Simulation mode is active: full workflow runs locally with live GitHub preflight checks and zero GitHub writes.'
+          :'Live writes enabled for '+((state.settings?.connectedRepo?.repo)||pinned||'this repository')+'.'
   }
   syncExecUi()
   execSel.onchange=async()=>{
@@ -237,10 +248,14 @@ function settings(){
     notice.textContent=syncIntervalLabel(updated.replySyncIntervalHours)+'.'
     syncMeta.textContent=updated.lastReplySyncAt?'Last checked '+stamp(updated.lastReplySyncAt):syncIntervalLabel(updated.replySyncIntervalHours)+'.'
   }
-  const order=field(panel,'Sort order',b?.order||'oldest',{oldest:'Oldest first',newest:'Newest first',quiet:'Least recently updated',active:'Recently updated'})
-  const size=field(panel,'Threads per scan',b?.limit||(pinned?10:5))
+  const scanGrid=el(panel,'div',null,'settings-scan-grid')
+  const orderCol=el(scanGrid,'div')
+  const sizeCol=el(scanGrid,'div')
+  const scopeCol=el(scanGrid,'div')
+  const order=field(orderCol,'Sort order',b?.order||'oldest',{oldest:'Oldest first',newest:'Newest first',quiet:'Least recently updated',active:'Recently updated'})
+  const size=field(sizeCol,'Threads per scan',b?.limit||(pinned?10:5))
   size.type='number';size.min=1;size.max=10
-  const include=field(panel,'Scan scope',(b?.includePRs??true)?'mixed':'issues',{issues:'Issues only',mixed:'Issues and PRs'})
+  const include=field(scopeCol,'Scan scope',(b?.includePRs??true)?'mixed':'issues',{issues:'Issues only',mixed:'Issues and PRs'})
   const bar=el(panel,'div',null,'settings-actions')
   const scanBtn=button(bar,'Scan threads',async()=>{
     const n=turn()
@@ -346,11 +361,16 @@ function renderBodyPreview(parent,body,max=900){
     if(!lines.length)continue
     const headingMatch=lines[0].match(/^#{1,4}\s+(.+)$/)
     if(headingMatch){
-      el(box,'h3',headingMatch[1].trim())
+      const h3=el(box,'h3')
+      appendInlineMarkdown(h3,headingMatch[1].trim())
       const rest=lines.slice(1).join('\n').trim()
-      if(rest)el(box,'p',rest)
+      if(rest){
+        const pEl=el(box,'p')
+        appendInlineMarkdown(pEl,rest)
+      }
     }else{
-      el(box,'p',lines.join('\n'))
+      const pEl=el(box,'p')
+      appendInlineMarkdown(pEl,lines.join('\n'))
     }
   }
 }
@@ -477,6 +497,28 @@ function card(parent,row,kind){
     el(a,'span',st.label,'tag')
   }
   if(follow&&row.task?.due&&d?.action!=='Propose closure')el(a,'span','Check '+row.task.due,'tag')
+  if(!history&&!follow&&!state.example&&p.type!=='PR'){
+    const linkedPrs=leads(p)
+    if(linkedPrs.length){
+      const prBar=el(a,'div',null,'card-pr-bar')
+      el(prBar,'span',count(linkedPrs.length,'linked PR'),'pill-earned pill-earned-info')
+      const expBtn=el(prBar,'button','Expand into case','card-expand-btn')
+      expBtn.type='button'
+      expBtn.onclick=async ev=>{
+        ev.preventDefault()
+        ev.stopPropagation()
+        expBtn.disabled=true
+        expBtn.textContent='Expanding…'
+        try{
+          await startBackgroundJob({kind:'expand',key:p.key,includeSearch:true,createGroup:true})
+        }catch(err){
+          notice.textContent=err.message||'Could not start expansion.'
+          expBtn.disabled=false
+          expBtn.textContent='Expand into case'
+        }
+      }
+    }
+  }
   if(!history&&protections(p).length)el(a,'span',protections(p).join(' · ')+' · Separate review','tag')
 }
 function inbox(index=false){
@@ -1185,14 +1227,16 @@ async function render(refresh=false){
     const group=state.groups.find(g=>g.id===key)
     const saved=state.groupHistory.find(e=>String(e.id)===key)
     counters(state)
-    const tab=page==='help'?'help':page==='case'?row?.decision?'follow':'home':['followup','thread-followup'].includes(page)?'follow':['saved','decision'].includes(page)?'history':page==='log'?'log':['group','threads'].includes(page)?'home':!state.batch?'settings':page||'home'
+    const needsWelcome=!state.batch&&!state.example&&!state.privateRepo
+    const tab=page==='help'?'help':page==='case'?row?.decision?'follow':'home':['followup','thread-followup'].includes(page)?'follow':['saved','decision'].includes(page)?'history':page==='log'?'log':['group','threads'].includes(page)?'home':page==='settings'?'settings':(!state.batch&&state.privateRepo)?'settings':page||'home'
     for(const a of document.querySelectorAll('nav a')){
       if(a.hash==='#'+tab)a.setAttribute('aria-current','page')
       else a.removeAttribute('aria-current')
     }
     if(page==='help')renderHelpPage(state)
     else if(page==='log')await renderLogPage(state)
-    else if(page==='settings'||!state.batch)settings()
+    else if(page==='settings'||(!state.batch&&state.privateRepo))settings()
+    else if(needsWelcome&&(!page||page==='home'||page==='threads'))renderWelcome(state,{onReady:()=>render(true)})
     else if(page==='group'&&group)dashboard(state,group)
     else if(page==='followup'&&saved)followUpCase(saved,render,state,{followPicker,nextFollowUpHref,evidence})
     else if(page==='thread-followup'&&row?.decision)threadFollowUp(row)
@@ -1210,8 +1254,9 @@ async function render(refresh=false){
       if(movedGroup){
         heading('Moved into a shared case')
         el(main,'p','This thread is now grouped under “'+movedGroup.question+'”.','note')
-        link(main,'Open shared case →','#group/'+movedGroup.id,'primary')
-        link(main,'Back to Inbox','#threads','plain')
+        const acts=el(main,'div',null,'action-buttons')
+        link(acts,'Open shared case →','#group/'+movedGroup.id,'primary')
+        link(acts,'Back to Inbox','#threads','plain')
       }else{
         heading('This view has changed')
         link(main,'Check the decision history','#history')
@@ -1250,6 +1295,16 @@ initJobsBar({
     if(document.querySelector('.inbox-drawer:not([hidden]) .cluster-card'))return
     const focused=document.activeElement?.tagName
     if(focused==='TEXTAREA'||focused==='INPUT')return
+    if(job.kind==='expand'&&job.href&&job.href.startsWith('#group/')){
+      const curHash=location.hash||'#home'
+      const onSeedCase=job.sourceKey&&curHash.toLowerCase()==='#case/'+encodeURIComponent(job.sourceKey).toLowerCase()
+      const onInbox=curHash==='#home'||curHash==='#threads'||curHash===''
+      if(onSeedCase||onInbox){
+        notice.textContent=job.summary||'Opened expanded shared case.'
+        location.hash=job.href
+        return
+      }
+    }
     render(true)
   },
   onNavigateJob:async job=>{

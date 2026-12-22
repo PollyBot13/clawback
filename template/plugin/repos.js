@@ -215,6 +215,7 @@ export async function createRepoManager(dataDir,{actor,privateRepo=null,adapters
     if(prevSettings){
       const inherit={}
       if(prevSettings.model)inherit.model=prevSettings.model
+      if(prevSettings.reviewAgent)inherit.reviewAgent=prevSettings.reviewAgent
       if(prevSettings.theme&&prevSettings.theme!=='custom')inherit.theme=prevSettings.theme
       if(prevSettings.themeMode)inherit.themeMode=prevSettings.themeMode
       if(Object.keys(inherit).length){

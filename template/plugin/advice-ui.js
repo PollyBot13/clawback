@@ -54,7 +54,7 @@ function renderMainCheckLine(box,mc){
   if(parts.length)el(box,'p',parts.join(' · '),'main-check-line')
 }
 
-function appendInlineMarkdown(parent,text){
+export function appendInlineMarkdown(parent,text){
   const re=/(\*\*[^*\n]+\*\*|`[^`\n]+`|\*(?!\s)[^*\n]+(?<!\s)\*)/g
   let last=0, m
   while((m=re.exec(text))!==null){

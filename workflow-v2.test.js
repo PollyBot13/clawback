@@ -1992,3 +1992,117 @@ test('v1.0.1 agent template routing: auto-detects installed clawback agent, pers
   assert.match(r2.sessionKey,/^agent:triage-team:clawback-/)
   assert.equal(seenKeys.length,3)
 })
+
+test('v1.0.2 Gateway-managed portal service, unified dataDir, allowedOrigins trust, /readiness, and openclaw clawback CLI',async t=>{
+  const {readOpenClawGatewayMeta,resolveDefaultDataDir,startPortalServer}=await import('./template/plugin/portal-server.js')
+  const {default:plugin}=await import('./template/plugin/index.js')
+  const {mkdirSync,writeFileSync}=await import('node:fs')
+  const tmp=mkdtempSync(join(tmpdir(),'clawback-v102-'))
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}))
+
+  // 1. Unified default dataDir prefers explicit > CLAWBACK_DIR > stateDir/clawback > OPENCLAW_STATE_DIR/clawback
+  assert.equal(resolveDefaultDataDir({explicitDir:'/custom/dir',env:{CLAWBACK_DIR:'/env/dir'},stateDir:'/st'}),'/custom/dir')
+  assert.equal(resolveDefaultDataDir({env:{CLAWBACK_DIR:'/env/dir'},stateDir:'/st'}),'/env/dir')
+  assert.equal(resolveDefaultDataDir({env:{},stateDir:join(tmp,'st'),cwd:tmp}),join(tmp,'st','clawback'))
+  assert.equal(resolveDefaultDataDir({env:{OPENCLAW_STATE_DIR:join(tmp,'env-st')},cwd:tmp}),join(tmp,'env-st','clawback'))
+  // Dev checkout compatibility: existing .data/clawback in cwd is still honored when stateDir is unset
+  mkdirSync(join(tmp,'.data','clawback'),{recursive:true})
+  assert.equal(resolveDefaultDataDir({env:{OPENCLAW_STATE_DIR:join(tmp,'env-st')},cwd:tmp}),join(tmp,'.data','clawback'))
+
+  // 2. Gateway metadata safely extracts port & trusted Control UI origins
+  const gwCfg={gateway:{port:19999,tailscale:{mode:'serve'},controlUi:{allowedOrigins:['https://desk-mini.tail1234.ts.net']}}}
+  const meta=readOpenClawGatewayMeta({config:gwCfg})
+  assert.equal(meta.gatewayPort,19999)
+  assert.equal(meta.tailscaleMode,'serve')
+  assert.equal(meta.allowedOrigins.length,1)
+  assert.equal(meta.allowedOrigins[0].hostname,'desk-mini.tail1234.ts.net')
+
+  // 3. startPortalServer serves /readiness, /welcome.js, and trusts gateway allowedOrigins ephemeral ports while blocking foreign origins
+  const portalDir=join(tmp,'portal-data')
+  const port=14421
+  const handle=await startPortalServer({
+    port,
+    dir:portalDir,
+    gatewayConfig:gwCfg,
+    managedByGateway:true,
+    env:{...process.env,OPENCLAW_STATE_DIR:join(tmp,'clean-st')}
+  })
+  t.after(async()=>{await handle.close()})
+
+  const qRes=await fetch(handle.url+'/queue')
+  assert.equal(qRes.status,200)
+  const qJson=await qRes.json()
+  assert.equal(qJson.managedByGateway,true)
+
+  const rRes=await fetch(handle.url+'/readiness')
+  assert.equal(rRes.status,200)
+  const rJson=await rRes.json()
+  assert.equal(rJson.portal.managedByGateway,true)
+  assert.equal(rJson.portal.port,port)
+  assert.equal(rJson.portal.dataDir,portalDir)
+  assert.equal(typeof rJson.gh.installed,'boolean')
+  assert.equal(typeof rJson.agent.reviewAgent,'string')
+
+  const wRes=await fetch(handle.url+'/welcome.js')
+  assert.equal(wRes.status,200)
+
+  // Tailscale Portal ephemeral port on gateway.controlUi.allowedOrigins passes Origin check (404 unknown route instead of 403)
+  const tsPost=await fetch(handle.url+'/unknown-endpoint',{
+    method:'POST',
+    headers:{Origin:'https://desk-mini.tail1234.ts.net:64016','Content-Type':'application/json'},
+    body:'{}'
+  })
+  assert.equal(tsPost.status,404)
+
+  // Third-party origin is still blocked with 403
+  const evilPost=await fetch(handle.url+'/unknown-endpoint',{
+    method:'POST',
+    headers:{Origin:'https://evil.example','Content-Type':'application/json'},
+    body:'{}'
+  })
+  assert.equal(evilPost.status,403)
+
+  // 4. Plugin entry registers CLI descriptor + Gateway-managed service and honors cli-metadata mode
+  const cliRegs=[]
+  const services=[]
+  const tools=[]
+  plugin.register({
+    registrationMode:'cli-metadata',
+    pluginConfig:{},
+    registerCli:(fn,opts)=>cliRegs.push({fn,opts}),
+    registerService:s=>services.push(s),
+    registerTool:t=>tools.push(t),
+    registerGatewayMethod:()=>{}
+  })
+  assert.equal(cliRegs.length,1)
+  assert.equal(cliRegs[0].opts.descriptors[0].name,'clawback')
+  assert.equal(services.length,0,'cli-metadata mode skips heavy service/tool registration')
+  assert.equal(tools.length,0)
+
+  const svcPort=14422
+  const fullServices=[]
+  plugin.register({
+    registrationMode:'full',
+    pluginConfig:{autoStartPortal:true,portalPort:svcPort},
+    runtime:{state:{resolveStateDir:()=>join(tmp,'svc-state')}},
+    registerCli:()=>{},
+    registerService:s=>fullServices.push(s),
+    registerTool:()=>{},
+    registerGatewayMethod:()=>{}
+  })
+  assert.equal(fullServices.length,1)
+  assert.equal(fullServices[0].id,'clawback-portal')
+  const logs=[]
+  await fullServices[0].start({
+    stateDir:join(tmp,'svc-state'),
+    config:gwCfg,
+    logger:{info:m=>logs.push(m),warn:m=>logs.push(m)}
+  })
+  t.after(async()=>{await fullServices[0].stop()})
+  const liveSvc=await fetch('http://127.0.0.1:'+svcPort+'/readiness')
+  assert.equal(liveSvc.status,200)
+  const liveBody=await liveSvc.json()
+  assert.equal(liveBody.portal.managedByGateway,true)
+  assert.equal(liveBody.portal.dataDir,join(tmp,'svc-state','clawback'))
+  await fullServices[0].stop()
+})

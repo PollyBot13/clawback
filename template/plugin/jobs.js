@@ -34,7 +34,8 @@ export function createJobManager(){
       error:j.error||'',
       dismissed:Boolean(j.dismissed),
       canRetry:Boolean(j.retryPayload),
-      ...(Number.isInteger(j.selectChoice)?{selectChoice:j.selectChoice}:{})
+      ...(Number.isInteger(j.selectChoice)?{selectChoice:j.selectChoice}:{}),
+      ...(j.sourceKey?{sourceKey:j.sourceKey}:{})
     }
   }
 
@@ -92,6 +93,7 @@ export function createJobManager(){
             if(typeof out.title==='string'&&out.title)job.title=out.title.slice(0,140)
             if(typeof out.external==='boolean')job.external=out.external
             if(Number.isInteger(out.selectChoice))job.selectChoice=out.selectChoice
+            if(typeof out.sourceKey==='string'&&out.sourceKey)job.sourceKey=out.sourceKey
           }
         }
       }catch(err){

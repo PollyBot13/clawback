@@ -10,11 +10,13 @@ Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk 
 
 ---
 
-## Key Capabilities (`v1.0.1`)
+## Key Capabilities (`v1.0.2`)
 
-- **Multi-Repo Decision Desk:** Connect and switch between multiple GitHub repositories in one Portal, each with an isolated SQLite register (`.data/clawback/repos/<slug>/queue.sqlite`), plus optional single-repo pinned mode (`CLAWBACK_PRIVATE_REPO`).
-- **Simulation vs. Live Execution:** Read-only repos (e.g., `openclaw/openclaw`) automatically run in **Simulation mode** (full local workflow + live read-only GitHub preflight checks + zero writes). Write-capable repos gate every live write (close, reply, split scope, Follow-up batch) behind an explicit **Live Confirm Bar**, idempotency markers, lock checks, and **PR head-SHA drift guards**.
+- **Zero-Friction Gateway-Managed Onboarding:** Installing the Agent Template or plugin automatically starts the local Decision Desk (`127.0.0.1:4318`) whenever the OpenClaw Gateway runs, shares `<stateDir>/clawback` automatically with the `clawback` agent, trusts `gateway.controlUi.allowedOrigins` (including Tailscale ephemeral Portal ports), provides `openclaw clawback` (`status` / `start` / `open`), and greets new maintainers with a single-screen **Welcome** flow (live `gh`/model/agent readiness checks, 1-click **Connect & scan**, 1-click **Try `openclaw/openclaw` (Simulation)**, and offline Practice Sandbox).
+- **Multi-Repo Decision Desk:** Connect and switch between multiple GitHub repositories in one Portal, each with an isolated SQLite register (`<stateDir>/clawback/repos/<slug>/queue.sqlite`), plus optional single-repo pinned mode (`CLAWBACK_PRIVATE_REPO` / `--repo`).
+- **Simulation vs. Live Execution:** New repos on the Welcome screen start in safe **Simulation mode** by default; read-only repos (e.g., `openclaw/openclaw`) automatically enforce Simulation mode (live read-only GitHub preflight checks + zero writes). Write-capable repos gate every live write (close, reply, split scope, Follow-up batch) behind an explicit **Live Confirm Bar**, idempotency markers, lock checks, and **PR head-SHA drift guards**.
 - **Case Desk (`#group/:id`) & Single-Thread Desk (`#case/:key`):**
+  - Linked PR badges (`N linked PRs`) and 1-click **`Expand into case`** directly on Inbox cards, with automatic navigation into the expanded Case Desk.
   - Prominent **Recommended** callout banner on `OpenClaw closure plan` and `OpenClaw advice`.
   - Uniform **`ISSUE`** / **`PR`** badges across Inbox, Case Desk, Single-Thread, Follow-up, Decisions, Drawers, and Top Navigator pickers.
   - Background **Verify against main** runs real local test suites (`node --test` or your custom per-repo Verification prompt), optionally routes through a dedicated **NVIDIA OpenShell** sandboxed agent (`Settings → Verification & OpenShell sandbox`), renders formatted safe-DOM findings + live OpenShell OCSF policy-denial telemetry, and supports manual editing + re-evaluation.
@@ -43,9 +45,11 @@ template/
 ├── CLAW.md                   # Clawback maintainer persona, evidence rules & workflow policy
 └── plugin/
     ├── package.json          # Standalone OpenClaw Code Plugin ("clawback-desk")
-    ├── openclaw.plugin.json  # Manifest: 5 tools, RPC data bindings, optional dataDir config
-    ├── index.js              # Multi-repo Gateway plugin entry (tools + RPC methods)
-    ├── portal.js             # Local HTTP Portal server (multi-repo + background jobs)
+    ├── openclaw.plugin.json  # Manifest: 5 tools, RPC bindings, CLI command, Gateway portal config
+    ├── index.js              # Multi-repo Gateway plugin (tools, RPCs, Gateway-managed Portal service & CLI)
+    ├── portal-server.js      # Reusable HTTP Portal server (multi-repo, readiness checks & background jobs)
+    ├── portal.js             # Standalone CLI entrypoint for the local HTTP Portal
+    ├── welcome.js            # First-run Welcome & live readiness onboarding screen
     ├── queue.js / store.js   # Core desk orchestration & isolated SQLite persistence seam
     ├── repos.js              # Multi-repo registry & zero-loss DB pool
     ├── execute.js / private.js # Guarded idempotent GitHub execution, preflight & SHA guards
@@ -73,35 +77,41 @@ template/
 - **OpenClaw CLI** (`2026.12.18-beta.1` or compatible)
 - **GitHub CLI (`gh`)** authenticated for private/write repos (public read-only repos also work in Simulation mode)
 
-### 1. Run the Decision Desk Portal locally
-```bash
-node template/plugin/portal.js
-```
-Open `http://127.0.0.1:4318` (or connect via **OpenClaw Control UI → Portals**).
+### 1. Install into OpenClaw (Recommended — Gateway-Managed Portal)
 
-Useful environment variables:
-- `PORT` — loopback port (default `4318`)
-- `CLAWBACK_DIR` — SQLite multi-repo data directory (default `.data/clawback`; set to `~/.openclaw/clawback` or configure `plugins.entries.clawback.config.dataDir` to share the exact register with the Gateway plugin)
-- `CLAWBACK_CONTROL_URL` — token-free Control UI base URL for one-click OpenClaw chat handoffs (default `http://127.0.0.1:18789/`)
-- `PUBLIC_URL` — optional token-free public origin (e.g. `https://<your-host>.ts.net`) when embedded behind OpenClaw Portals / Tailscale; permits matching-host ephemeral portal ports while blocking third-party origins with `HTTP 403`
-- `CLAWBACK_PRIVATE_REPO` + `CLAWBACK_SANDBOX_WRITE=1` — optional single-repo pinned mode
-
-### 2. Install into OpenClaw (Template Agent or Code Plugin)
-
-**Option A — Full Clawback Agent Template (creates dedicated `clawback` agent + `SOUL.md` + bundled plugin):**
+**Option A — Full Clawback Agent Template (creates dedicated `clawback` agent + `SOUL.md` + Gateway-managed Portal + `openclaw clawback` CLI):**
 ```bash
 git clone https://github.com/PollyBot13/clawback.git
 openclaw templates add ./clawback/template --accept-capabilities
-node ~/.openclaw/extensions/clawback/portal.js
+openclaw gateway restart
+openclaw clawback open
 ```
-*(Or download `clawback-1.0.1.claw.tgz` from Releases, unpack with `tar -xzf clawback-1.0.1.claw.tgz`, and run `openclaw templates add ./package --accept-capabilities`.)*
+*(Or download `clawback-1.0.2.claw.tgz` from Releases, unpack with `tar -xzf clawback-1.0.2.claw.tgz`, and run `openclaw templates add ./package --accept-capabilities`.)*
 
-**Option B — Install as a Gateway Code Plugin (adds `clawback_*` tools to existing agents):**
+Once installed and the Gateway is running, Clawback automatically starts its local Decision Desk at `http://127.0.0.1:4318` (and works directly through **OpenClaw Control UI → Portals** over localhost or Tailscale without setting `PUBLIC_URL`), sharing `<stateDir>/clawback` with the `clawback` agent. Use `openclaw clawback status` to verify Portal health, `gh` auth, and OpenClaw model readiness.
+
+**Option B — Install as a Gateway Code Plugin (adds `clawback_*` tools, Gateway-managed Portal & `openclaw clawback` CLI to existing agents):**
 ```bash
 openclaw plugins validate --root template/plugin --entry ./index.js
 openclaw plugins install --link --accept-capabilities ./template/plugin
 ```
 *(On Gateways with an explicit `plugins.allow` allowlist, add `"clawback"` to `plugins.allow` and reload with `openclaw plugins reload clawback`.)*
+
+### 2. Standalone / Pinned Mode (Optional)
+```bash
+openclaw clawback start --port 4318 --open
+# Or directly without the OpenClaw CLI:
+node template/plugin/portal.js
+```
+Open `http://127.0.0.1:4318` (or connect via **OpenClaw Control UI → Portals**).
+
+Useful plugin config keys (`plugins.entries.clawback.config`) & environment variables:
+- `autoStartPortal` (`CLAWBACK_AUTO_START_PORTAL=0` to disable) — auto-start Decision Desk with Gateway (default `true`)
+- `portalPort` / `PORT` — loopback port (default `4318`)
+- `dataDir` / `CLAWBACK_DIR` — SQLite multi-repo data directory (defaults to `<OPENCLAW_STATE_DIR || ~/.openclaw>/clawback`, or `.data/clawback` when present in a dev checkout)
+- `controlUrl` / `CLAWBACK_CONTROL_URL` — token-free Control UI base URL for one-click OpenClaw chat handoffs (default `http://127.0.0.1:<gateway.port>/`)
+- `publicUrl` / `PUBLIC_URL` — optional token-free public origin (e.g. `https://<your-host>.ts.net`) when embedded behind OpenClaw Portals / Tailscale; origins in `gateway.controlUi.allowedOrigins` are also trusted automatically while third-party origins return `HTTP 403`
+- `CLAWBACK_PRIVATE_REPO` (`--repo`) + `CLAWBACK_SANDBOX_WRITE=1` (`--write`) — optional single-repo pinned mode
 
 ---
 
