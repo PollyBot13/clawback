@@ -222,6 +222,49 @@ function clipTitle(text,max=56){
   return (sp>max*0.5?cut.slice(0,sp):cut).replace(/[,:;.-]+$/,'')+'…'
 }
 
+function queryGatewayPortalOrigins({port,env=process.env,timeoutMs=2500}={}){
+  return new Promise(resolve=>{
+    let child
+    try{
+      child=spawn(env?.OPENCLAW_BIN||'openclaw',['gateway','call','portal.list','--params','{}','--json'],{env,timeout:timeoutMs})
+    }catch{
+      return resolve([])
+    }
+    let out=''
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data',c=>{if(out.length<65536)out+=String(c)})
+    child.on('error',()=>resolve([]))
+    child.on('close',code=>{
+      if(code!==0)return resolve([])
+      const start=out.indexOf('{')
+      const end=out.lastIndexOf('}')
+      if(start<0||end<=start)return resolve([])
+      try{
+        const parsed=JSON.parse(out.slice(start,end+1))
+        const list=Array.isArray(parsed?.portals)?parsed.portals:[]
+        const origins=[]
+        const seen=new Set()
+        for(const p of list){
+          if(Number(p?.port)!==Number(port))continue
+          const rawUrl=typeof p?.publicUrl==='string'&&p.publicUrl.trim()?p.publicUrl.trim():(typeof p?.url==='string'?p.url.trim():'')
+          if(!rawUrl)continue
+          try{
+            const u=new URL(rawUrl)
+            if((u.protocol!=='https:'&&u.protocol!=='http:')||u.username||u.password)continue
+            const key=u.origin.toLowerCase()
+            if(seen.has(key))continue
+            seen.add(key)
+            origins.push(u.origin)
+          }catch{}
+        }
+        resolve(origins)
+      }catch{
+        resolve([])
+      }
+    })
+  })
+}
+
 export async function startPortalServer(opts={}){
   const env=opts.env||process.env
   const port=Number(opts.port||env.PORT||4318)
@@ -256,20 +299,66 @@ export async function startPortalServer(opts={}){
 
   const allowedHosts=new Set(['127.0.0.1:'+port,'localhost:'+port,...trustedOrigins.map(u=>u.host.toLowerCase())])
   const allowedOriginSet=new Set([...[...localOrigins].map(o=>o.toLowerCase()),...trustedOrigins.map(u=>u.origin.toLowerCase())])
+  // Authoritative active OpenClaw Gateway Portals targeting this exact loopback port (exact normalized origin+port, never client-supplied headers or wildcard ports).
+  const listPortalsFn=typeof opts.listGatewayPortals==='function'
+    ?opts.listGatewayPortals
+    :(opts.managedByGateway||gwMeta.tailscaleMode==='serve'||gwMeta.tailscaleMode==='funnel'
+      ?()=>queryGatewayPortalOrigins({port,env})
+      :null)
+  let gwPortalOrigins=[]
+  let gwPortalSet=new Set()
+  let gwPortalAt=0
+  const GW_PORTAL_TTL_MS=15_000
+  const GW_PORTAL_MISS_COOLDOWN_MS=2_000
+  async function refreshGatewayPortals(forceOnMiss=false){
+    if(!listPortalsFn)return
+    const age=Date.now()-gwPortalAt
+    if(!forceOnMiss&&gwPortalAt&&age<GW_PORTAL_TTL_MS)return
+    if(forceOnMiss&&gwPortalAt&&age<GW_PORTAL_MISS_COOLDOWN_MS)return
+    gwPortalAt=Date.now()
+    try{
+      const raw=await Promise.resolve(listPortalsFn({port}))
+      const clean=[]
+      const nextSet=new Set()
+      for(const item of Array.isArray(raw)?raw:[]){
+        const str=typeof item==='string'?item:(Number(item?.port)===port?(item?.publicUrl||item?.url||''):'')
+        if(!str)continue
+        try{
+          const u=new URL(str)
+          if((u.protocol!=='https:'&&u.protocol!=='http:')||u.username||u.password)continue
+          const k=u.origin.toLowerCase()
+          if(nextSet.has(k))continue
+          nextSet.add(k)
+          clean.push(u.origin)
+        }catch{}
+      }
+      gwPortalOrigins=clean
+      gwPortalSet=nextSet
+    }catch{}
+  }
   function isAllowedHost(rawHost){
     if(!rawHost)return false
-    return allowedHosts.has(String(rawHost).trim().toLowerCase())
-  }
-  function isAllowedOrigin(rawOrigin){
-    if(!rawOrigin)return false
-    try{
-      const parsed=new URL(String(rawOrigin).trim())
-      return allowedOriginSet.has(parsed.origin.toLowerCase())
-    }catch{
-      return false
+    const clean=String(rawHost).trim().toLowerCase()
+    if(allowedHosts.has(clean))return true
+    for(const orig of gwPortalOrigins){
+      try{if(new URL(orig).host.toLowerCase()===clean)return true}catch{}
     }
+    return false
   }
-  const frameAncestors=["'self'",...trustedOrigins.map(u=>u.origin)].join(' ')
+  async function isAllowedOrigin(rawOrigin){
+    if(!rawOrigin)return false
+    let parsed
+    try{parsed=new URL(String(rawOrigin).trim())}catch{return false}
+    const key=parsed.origin.toLowerCase()
+    if(allowedOriginSet.has(key))return true
+    if(gwPortalSet.has(key))return true
+    if(listPortalsFn){
+      await refreshGatewayPortals(true)
+      if(gwPortalSet.has(key))return true
+    }
+    return false
+  }
+  const currentFrameAncestors=()=>["'self'",...trustedOrigins.map(u=>u.origin),...gwPortalOrigins].join(' ')
 
   const dir=resolveDefaultDataDir({explicitDir:opts.dir,env,stateDir:opts.stateDir})
   const authToken=ensurePortalToken({explicitToken:opts.authToken,dir,env})
@@ -304,9 +393,12 @@ export async function startPortalServer(opts={}){
   }
   const privateRepo=opts.privateRepo!==undefined?opts.privateRepo:env.CLAWBACK_PRIVATE_REPO
   const sandboxWriteEnabled=opts.sandboxWrite!==undefined?Boolean(opts.sandboxWrite):env.CLAWBACK_SANDBOX_WRITE==='1'
+  const tailscaleHttpsControl=(gwMeta.tailscaleMode==='serve'||gwMeta.tailscaleMode==='funnel')
+    ?gwMeta.allowedOrigins.find(u=>u.protocol==='https:')
+    :null
   const controlRaw=opts.controlUrl!==undefined&&String(opts.controlUrl||'').trim()
     ?String(opts.controlUrl).trim()
-    :(typeof env.CLAWBACK_CONTROL_URL==='string'&&env.CLAWBACK_CONTROL_URL.trim())||('http://127.0.0.1:'+gwMeta.gatewayPort+'/')
+    :(typeof env.CLAWBACK_CONTROL_URL==='string'&&env.CLAWBACK_CONTROL_URL.trim())||(tailscaleHttpsControl?(tailscaleHttpsControl.origin+'/'):('http://127.0.0.1:'+gwMeta.gatewayPort+'/'))
   // Operator configuration only. No Gateway credentials or commands in the desk.
   const control=new URL(controlRaw)
   if(control.protocol!=='https:'&&!(control.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(control.hostname))
@@ -470,7 +562,7 @@ export async function startPortalServer(opts={}){
   const enableFixtureRoutes=Boolean(opts.enableFixtureRoutes||env.CLAWBACK_ENABLE_FIXTURE_ROUTES==='1')
   const server=createServer(async(req,res)=>{
     res.setHeader('Cache-Control','no-store')
-    res.setHeader('Content-Security-Policy',"default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors "+frameAncestors)
+    res.setHeader('Content-Security-Policy',"default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors "+currentFrameAncestors())
     res.setHeader('X-Content-Type-Options','nosniff')
     if(!isAllowedHost(req.headers.host))return res.writeHead(403).end()
     const [url,qs='']=req.url.split('?')
@@ -591,7 +683,7 @@ export async function startPortalServer(opts={}){
         return res.writeHead(404).end()
       }
 
-      if(req.method!=='POST'||!isAllowedOrigin(req.headers.origin)||req.headers['content-type']!=='application/json')return res.writeHead(403).end()
+      if(req.method!=='POST'||!(await isAllowedOrigin(req.headers.origin))||req.headers['content-type']!=='application/json')return res.writeHead(403).end()
 
       // Session sign-in / sign-out endpoints (validate portal auth token with constant-time comparison).
       if(path==='/auth/session'){

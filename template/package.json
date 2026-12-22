@@ -1,6 +1,6 @@
 {
   "name": "@pollybot13/clawback",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "GitHub maintainer decision desk: cluster overlapping issues & competing PRs around one ruling, verify untrusted PRs in NVIDIA OpenShell, and confirm every GitHub reply or closure.",
   "license": "MIT",
   "keywords": [

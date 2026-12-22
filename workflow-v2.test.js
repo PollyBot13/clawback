@@ -2947,3 +2947,74 @@ test('v1.0.8 security: Follow-up replySingleThread and all PR execution paths fa
   assert.equal(feed.issues.get(2).state,'closed')
   assert.equal(feed.writes.length,writesBefore+2)
 })
+
+test('v1.0.9 Tailscale OpenClaw Portal: trusts exact active Gateway portal.list origin+port targeting this port, rejects unlisted ports & other-port portals, and defaults Tailscale chatBase',async t=>{
+  const {startPortalServer}=await import('./template/plugin/portal-server.js')
+  const tmp=mkdtempSync(join(tmpdir(),'clawback-v109-portal-'))
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}))
+  const port=14431
+  const gwCfg={gateway:{port:18789,tailscale:{mode:'serve'},controlUi:{allowedOrigins:['https://desk-mini.tail1234.ts.net']}}}
+  const handle=await startPortalServer({
+    port,
+    dir:join(tmp,'portal'),
+    gatewayConfig:gwCfg,
+    managedByGateway:true,
+    listGatewayPortals:async()=>[
+      {id:'p-clawback',port,publicUrl:'https://desk-mini.tail1234.ts.net:64016/'},
+      {id:'p-other',port:9999,publicUrl:'https://desk-mini.tail1234.ts.net:64999/'}
+    ],
+    env:{...process.env,OPENCLAW_STATE_DIR:join(tmp,'st')}
+  })
+  t.after(async()=>{await handle.close()})
+
+  // 1. Exact active Gateway Portal origin targeting our port passes Origin check & authenticates cleanly!
+  const authRes=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:'https://desk-mini.tail1234.ts.net:64016','Content-Type':'application/json'},
+    body:JSON.stringify({token:handle.authToken})
+  })
+  assert.equal(authRes.status,200)
+  const setCookie=authRes.headers.get('set-cookie')||''
+  assert.match(setCookie,/Secure/i)
+  const cookiePair=setCookie.split(';')[0]
+  const {csrf}=await authRes.json()
+
+  // Authenticated POST from active Portal origin succeeds with valid cookie + CSRF
+  const okSettings=await fetch(handle.url+'/settings',{
+    method:'POST',
+    headers:{Origin:'https://desk-mini.tail1234.ts.net:64016',Cookie:cookiePair,'X-Clawback-Csrf':csrf,'Content-Type':'application/json'},
+    body:JSON.stringify({requireOpenShell:true})
+  })
+  assert.equal(okSettings.status,200)
+
+  // Unauthenticated POST from active Portal origin STILL returns 401!
+  const unauthFromPortal=await fetch(handle.url+'/settings',{
+    method:'POST',
+    headers:{Origin:'https://desk-mini.tail1234.ts.net:64016','Content-Type':'application/json'},
+    body:JSON.stringify({requireOpenShell:false})
+  })
+  assert.equal(unauthFromPortal.status,401)
+
+  // 2. Unlisted port on same Tailscale hostname is REJECTED with 403!
+  const unlistedPort=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:'https://desk-mini.tail1234.ts.net:64111','Content-Type':'application/json'},
+    body:JSON.stringify({token:handle.authToken})
+  })
+  assert.equal(unlistedPort.status,403)
+
+  // 3. Portal targeting a DIFFERENT local port (9999) is REJECTED with 403!
+  const otherTargetPortal=await fetch(handle.url+'/auth/session',{
+    method:'POST',
+    headers:{Origin:'https://desk-mini.tail1234.ts.net:64999','Content-Type':'application/json'},
+    body:JSON.stringify({token:handle.authToken})
+  })
+  assert.equal(otherTargetPortal.status,403)
+
+  // 4. Tailscale serve mode automatically defaults chatBase to the HTTPS Tailscale Control UI URL (never localhost:18789)!
+  const qRes=await fetch(handle.url+'/queue',{headers:{Authorization:'Bearer '+handle.authToken}})
+  assert.equal(qRes.status,200)
+  const qJson=await qRes.json()
+  assert.equal(qJson.chatBase,'https://desk-mini.tail1234.ts.net/chat')
+  assert.equal(qJson.newSession,'https://desk-mini.tail1234.ts.net/new')
+})
