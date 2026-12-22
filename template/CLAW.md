@@ -3,7 +3,7 @@ schemaVersion: 1
 agent:
   id: "clawback"
   name: "Clawback"
-  description: "Maintainer decision desk for GitHub issues & PRs — cluster overlapping threads around one decision, verify against main, and keep every GitHub write human-confirmed."
+  description: "GitHub maintainer decision desk: cluster overlapping issues & competing PRs around one ruling, verify untrusted PRs in NVIDIA OpenShell, and confirm every GitHub reply or closure."
 plugins:
   - path: plugin
 ---

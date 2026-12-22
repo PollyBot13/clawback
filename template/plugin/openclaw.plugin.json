@@ -1,7 +1,7 @@
 {
   "id": "clawback",
   "name": "Clawback",
-  "description": "Maintainer decision desk for GitHub issues & PRs: cluster related threads, compare policy options, verify against main, track Follow-up, and link superseding PRs.",
+  "description": "GitHub maintainer decision desk: cluster overlapping issues & competing PRs around one ruling, verify untrusted PRs in NVIDIA OpenShell, and confirm every GitHub reply or closure.",
   "activation": {
     "onStartup": true,
     "onCommands": [
