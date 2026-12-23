@@ -10,7 +10,7 @@ Clawback is an OpenClaw agent template, Gateway plugin, and local Decision Desk 
 
 ---
 
-## Key Capabilities (`v1.0.14`)
+## Key Capabilities (`v1.0.15`)
 
 - **Zero-Friction UI-First Onboarding:** Installing the Agent Template automatically starts the Gateway-managed Decision Desk (`4318`), opens an adaptive OpenClaw **Web preview** / Portal link matching how you connect (Tailscale HTTPS, private ingress, LAN TLS, or localhost — zero hardcoded localhost links or CLI commands required), unlocks via a single-use 2-minute `clawback_unlock_code` right from OpenClaw chat, and greets maintainers with a single-screen **Welcome** flow (live `gh`/model/agent readiness checks, 1-click **Connect & scan**, and 1-click **Try `openclaw/openclaw` (Dry run)**).
 - **Multi-Repo Decision Desk:** Connect and switch between multiple GitHub repositories in one Portal, each with an isolated SQLite register (`<stateDir>/clawback/repos/<slug>/queue.sqlite`), plus optional single-repo pinned mode (`CLAWBACK_PRIVATE_REPO` / `--repo`).
@@ -89,12 +89,12 @@ Install straight from **OpenClaw Control UI → New agent → Browse templates �
 ```bash
 openclaw templates add @pollybot13/clawback --accept-capabilities
 ```
-*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.14.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`.)*
+*(Or from GitHub directly: `git clone https://github.com/PollyBot13/clawback.git && openclaw templates add ./clawback/template --accept-capabilities`, or unpack `clawback-1.0.15.claw.tgz` from Releases and run `openclaw templates add ./package --accept-capabilities`.)*
 
 > **Blocked by host plugin policy (`Disabled by host policy`)?**
 > On fresh OpenClaw installs, 1-click **Add** works out of the box. On allowlist-hardened Gateways where template setup blocks the bundled plugin, open a new chat with your **main** OpenClaw agent and paste:
 > ```text
-> Please install the Clawback plugin from ClawHub (`clawhub:@pollybot13/clawback-desk@1.0.14`, runtime plugin id `clawback`) without creating a second agent, and verify the Decision Desk responds on port 4318 (only restart the Gateway if it did not hot-load).
+> Please install the Clawback plugin from ClawHub (`clawhub:@pollybot13/clawback-desk@1.0.15`, runtime plugin id `clawback`) without creating a second agent, and verify the Decision Desk responds on port 4318 (only restart the Gateway if it did not hot-load).
 > ```
 > Then return to your Clawback chat and say **"Open Clawback"**.
 
@@ -102,7 +102,7 @@ Once installed, Clawback opens an adaptive OpenClaw **Web preview** / Portal lin
 
 **Option B — Install as a Gateway Code Plugin (adds `clawback_*` tools, Gateway-managed Portal & `openclaw clawback` CLI to existing agents):**
 ```bash
-openclaw plugins install clawhub:@pollybot13/clawback-desk@1.0.14
+openclaw plugins install clawhub:@pollybot13/clawback-desk@1.0.15
 # Or from a local checkout:
 openclaw plugins validate --root template/plugin --entry ./index.js
 openclaw plugins install --link --accept-capabilities ./template/plugin

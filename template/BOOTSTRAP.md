@@ -8,7 +8,7 @@ Keep first-run setup 100% inside the OpenClaw UI (no CLI commands, no hardcoded 
      - Explain concisely in 1–2 sentences that the **Clawback** agent is ready, but OpenClaw's host plugin policy blocked installing its bundled `clawback` plugin during template setup (so the Decision Desk server and `clawback_*` tools aren't active yet).
      - Give the maintainer this exact **copy-paste prompt** and instruct them to open a **new chat with their `main` OpenClaw agent**:
        ```text
-       Please install the Clawback plugin from ClawHub (`clawhub:@pollybot13/clawback-desk@1.0.14`, runtime plugin id `clawback`) without creating a second agent, and verify the Decision Desk responds on port 4318 (only restart the Gateway if it did not hot-load).
+       Please install the Clawback plugin from ClawHub (`clawhub:@pollybot13/clawback-desk@1.0.15`, runtime plugin id `clawback`) without creating a second agent, and verify the Decision Desk responds on port 4318 (only restart the Gateway if it did not hot-load).
        ```
      - End by telling them: once your `main` agent confirms port `4318` is live, come right back to this chat and say **"Open Clawback"**.
 2. **If the bundled `clawback` plugin loaded cleanly (`clawback_unlock_code` IS available):**

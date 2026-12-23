@@ -3428,7 +3428,7 @@ test('v1.0.13 hardening: pinned read-only desk blocks connectRepo write escalati
   }
   assert.ok(!/^\s*-\s*(exec|gateway|plugins|write|edit)\s*$/m.test(clawMd),'CLAW.md should stay least-privilege without exec/gateway/plugins/write/edit')
   const bootstrapMd=readFileSync(join(process.cwd(),'template','BOOTSTRAP.md'),'utf8')
-  assert.ok(bootstrapMd.includes('clawhub:@pollybot13/clawback-desk@1.0.14')&&bootstrapMd.includes('main'),'BOOTSTRAP.md must provide the exact publisher-qualified ClawHub plugin spec for main')
+  assert.ok(bootstrapMd.includes('clawhub:@pollybot13/clawback-desk@1.0.15')&&bootstrapMd.includes('main'),'BOOTSTRAP.md must provide the exact publisher-qualified ClawHub plugin spec for main')
   assert.ok(!bootstrapMd.includes('add "clawback" to plugins.allow'),'BOOTSTRAP.md should not instruct manual plugins.allow editing')
 })
 
