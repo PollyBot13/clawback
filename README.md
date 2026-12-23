@@ -159,3 +159,7 @@ For full real-browser + real-OpenClaw + real-GitHub end-to-end validation agains
 ## Legacy Prototype
 
 Early v1 standalone prototype files (`server.js`, `desk.js`, `cli.js`, `desk.test.js`) remain at the repository root for historical test coverage; all active plugin, agent template, and Portal code lives under `template/`.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
