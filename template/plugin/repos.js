@@ -26,11 +26,11 @@ function inboxCount(state){
   return (state.groups||[]).length+(state.inbox||[]).length
 }
 
-export async function createRepoManager(dataDir,{actor,privateRepo=null,adapters=null,readApi,writeApi}={}){
+export async function createRepoManager(dataDir,{actor,privateRepo=null,allowLiveWrites,adapters=null,readApi,writeApi}={}){
   // Single-repo pinned mode (CLAWBACK_PRIVATE_REPO): preserves strict pinned isolation!
   if(privateRepo){
     const dbDir=join(dataDir,'private',...privateRepo.split('/'))
-    const db=desk(dbDir,{adapters:adapters||undefined,actor,privateRepo})
+    const db=desk(dbDir,{adapters:adapters||undefined,actor,privateRepo,allowLiveWrites})
     return {
       pinned:true,
       activeRepo:()=>privateRepo,

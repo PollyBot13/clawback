@@ -3349,3 +3349,84 @@ test('v1.0.11 security: third-party receipt markers cannot veto approved actions
   assert.equal(single2.execution.status,'closed')
   assert.equal(feed2.writes.filter(w=>w.method==='POST').length,1)
 })
+
+test('v1.0.13 hardening: pinned read-only desk blocks connectRepo write escalation, sessions expire & revoke on logout, and CLAW.md/BOOTSTRAP.md expose bounded tools + allowlist recovery',async t=>{
+  // 1. Pinned read-only desk (started without --write / writer) NEVER escalates to live writes on connectRepo or updateSettings
+  const dirPin=mkdtempSync(join(tmpdir(),'clawback-v1013-pin-'))
+  t.after(()=>rmSync(dirPin,{recursive:true,force:true}))
+  const repo='acme/pinned-ro'
+  const reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,private:true,default_branch:'main',permissions:{push:true,maintain:true,admin:true}}
+    return []
+  }
+  let writeCalled=false
+  const dbPin=desk(dirPin,{reader,writer:null,privateRepo:repo,allowLiveWrites:false})
+  t.after(()=>dbPin.close())
+  assert.equal(dbPin.list().sandboxWrite,false)
+  assert.equal(dbPin.list().trainingMode,true)
+  const reconnected=await dbPin.connectRepo({repo,dryRun:false},{
+    readApi:reader,
+    writeApi:async()=>{writeCalled=true;return {}}
+  })
+  assert.equal(reconnected.sandboxWrite,false,'Pinned read-only mode must NEVER construct activeWriter on connectRepo')
+  assert.equal(reconnected.trainingMode,true)
+  assert.equal(dbPin.list().sandboxWrite,false)
+  assert.throws(()=>dbPin.updateSettings({dryRun:false}),/Live GitHub writes are disabled in read-only pinned mode/)
+  assert.equal(writeCalled,false)
+
+  // 2. Server-side Portal session registry revokes cookies on POST /auth/logout AND rejects expired sessions
+  const dirPortal=mkdtempSync(join(tmpdir(),'clawback-v1013-sess-'))
+  t.after(()=>rmSync(dirPortal,{recursive:true,force:true}))
+  const {startPortalServer,mintUnlockCode}=await import('./template/plugin/portal-server.js')
+  const srv=await startPortalServer({port:4397,dir:dirPortal,sessionTtlMs:150,managedByGateway:false})
+  t.after(async()=>{await srv.close()})
+  const origin='http://127.0.0.1:'+srv.port
+
+  // Login #1 -> test immediate logout revocation (replay of captured cookie MUST return 401!)
+  const code1=mintUnlockCode({dir:dirPortal}).code
+  const login1=await fetch(origin+'/auth/session',{
+    method:'POST',
+    headers:{Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({token:code1})
+  })
+  assert.equal(login1.status,200)
+  const setCookie1=login1.headers.get('set-cookie')||''
+  assert.match(setCookie1,/Max-Age=/)
+  const cookieHeader1=setCookie1.split(';')[0]
+  const ok1=await fetch(origin+'/queue',{headers:{Cookie:cookieHeader1}})
+  assert.equal(ok1.status,200)
+
+  const logout1=await fetch(origin+'/auth/logout',{
+    method:'POST',
+    headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookieHeader1},
+    body:'{}'
+  })
+  assert.equal(logout1.status,200)
+  const afterLogout=await fetch(origin+'/queue',{headers:{Cookie:cookieHeader1}})
+  assert.equal(afterLogout.status,401,'Replaying a logged-out session cookie must fail closed with 401')
+
+  // Login #2 -> wait past sessionTtlMs (150ms) -> server MUST expire session with 401!
+  const code2=mintUnlockCode({dir:dirPortal}).code
+  const login2=await fetch(origin+'/auth/session',{
+    method:'POST',
+    headers:{Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({token:code2})
+  })
+  assert.equal(login2.status,200)
+  const cookieHeader2=(login2.headers.get('set-cookie')||'').split(';')[0]
+  const ok2=await fetch(origin+'/queue',{headers:{Cookie:cookieHeader2}})
+  assert.equal(ok2.status,200)
+  await new Promise(r=>setTimeout(r,220))
+  const afterExpire=await fetch(origin+'/queue',{headers:{Cookie:cookieHeader2}})
+  assert.equal(afterExpire.status,401,'Expired session cookie must fail closed with 401')
+
+  // 3. CLAW.md declares bounded agent.tools with all 6 clawback_* tools + portal, and BOOTSTRAP.md handles plugins.allow recovery
+  const {readFileSync}=await import('node:fs')
+  const clawMd=readFileSync(join(process.cwd(),'template','CLAW.md'),'utf8')
+  for(const toolName of ['portal','clawback_queue','clawback_propose','clawback_review','clawback_recall','clawback_link_pr','clawback_unlock_code']){
+    assert.ok(clawMd.includes('- '+toolName),'CLAW.md must explicitly allow '+toolName)
+  }
+  assert.ok(!/^\s*-\s*(exec|gateway|plugins|write|edit)\s*$/m.test(clawMd),'CLAW.md should stay least-privilege without exec/gateway/plugins/write/edit')
+  const bootstrapMd=readFileSync(join(process.cwd(),'template','BOOTSTRAP.md'),'utf8')
+  assert.ok(bootstrapMd.includes('plugins.allow')&&bootstrapMd.includes('main'),'BOOTSTRAP.md must guide users to their main agent when plugins.allow blocks setup')
+})

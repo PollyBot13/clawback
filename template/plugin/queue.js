@@ -137,9 +137,10 @@ async function checkClosure(p,plan,get){
   }
 }
 
-export function desk(dir,{practice=false,example=practice,reader,writer,privateRepo,store:customStore,actor,adapters}={}){
+export function desk(dir,{practice=false,example=practice,reader,writer,privateRepo,allowLiveWrites,store:customStore,actor,adapters}={}){
   const initialReader=adapters?.reader??reader??github
   const initialWriter=adapters?.writer??writer??null
+  const canWrite=privateRepo?(allowLiveWrites!==undefined?Boolean(allowLiveWrites):Boolean(initialWriter)):true
   const modelDiscovery=adapters?.discoverModels??discoverOpenClawModels
   const hasCustomDiscovery=Boolean(adapters?.discoverModels)
   if(privateRepo&&initialReader===github)throw Error('Private reader unavailable.')
@@ -165,12 +166,13 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
   }
   function isTrainingMode(){
     if(example)return false
+    if(!canWrite)return true
     const connected=getConnectedRepo()
     if(connected&&!connected.permissions?.push)return true
     return Boolean(readSetting('dryRun',false))
   }
   function effectiveWriter(){
-    if(isTrainingMode())return null
+    if(!canWrite||isTrainingMode())return null
     return activeWriter
   }
   function activeReviewAgent(){
@@ -287,6 +289,9 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     }
     if(patch.dryRun!==undefined){
       const connected=getConnectedRepo()
+      if(!patch.dryRun&&!canWrite){
+        throw Error('Live GitHub writes are disabled in read-only pinned mode (restart with --write to enable).')
+      }
       if(!patch.dryRun&&connected&&!connected.permissions?.push){
         throw Error('Dry run mode is required for read-only repository '+connected.repo+'.')
       }
@@ -314,7 +319,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       throw Error('This desk is pinned to '+privateRepo+' for this session.')
     }
     writeSetting('connectedRepo',info)
-    if(!info.permissions.push){
+    if(!info.permissions.push||!canWrite){
       writeSetting('dryRun',true)
       activeWriter=null
       if(!privateRepo)activeReader=await repoReader(info.repo,readApi)
@@ -324,7 +329,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       if(!privateRepo){
         activeReader=await repoReader(info.repo,readApi)
         activeWriter=await privateWriter(info.repo,{readApi,writeApi,allowPublic:true})
-      }else if(!activeWriter){
+      }else if(!activeWriter&&canWrite){
         activeWriter=await privateWriter(info.repo,{readApi,writeApi,allowPublic:true})
       }
     }

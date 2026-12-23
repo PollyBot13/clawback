@@ -448,11 +448,27 @@ export async function startPortalServer(opts={}){
 
   const dir=resolveDefaultDataDir({explicitDir:opts.dir,env,stateDir:opts.stateDir})
   const authToken=ensurePortalToken({explicitToken:opts.authToken,dir,env})
+  const DEFAULT_SESSION_TTL_MS=12*60*60*1000
+  const MAX_ACTIVE_SESSIONS=128
+  const sessionTtlMs=Number.isFinite(Number(opts.sessionTtlMs))&&Number(opts.sessionTtlMs)>0
+    ?Number(opts.sessionTtlMs)
+    :DEFAULT_SESSION_TTL_MS
+  const activeSessions=new Map()
+  const pruneSessions=(nowMs=Date.now())=>{
+    for(const [k,entry] of activeSessions){
+      if(!entry||entry.expiresAt<=nowMs)activeSessions.delete(k)
+    }
+    while(activeSessions.size>MAX_ACTIVE_SESSIONS){
+      const oldest=activeSessions.keys().next().value
+      if(oldest===undefined)break
+      activeSessions.delete(oldest)
+    }
+  }
   const sessionSecret=randomBytes(32)
   const csrfSecret=randomBytes(32)
   const signSession=sid=>createHmac('sha256',sessionSecret).update(sid).digest('hex')
   const deriveCsrf=sid=>createHmac('sha256',csrfSecret).update(sid).digest('hex')
-  const verifySessionCookie=req=>{
+  const parseSignedSession=req=>{
     const raw=parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]||''
     const dot=raw.indexOf('.')
     if(dot<=0)return null
@@ -460,6 +476,18 @@ export async function startPortalServer(opts={}){
     const sig=raw.slice(dot+1)
     if(!/^[a-f0-9]{32,96}$/i.test(sid))return null
     if(!safeEqualText(sig,signSession(sid)))return null
+    return sid
+  }
+  const verifySessionCookie=req=>{
+    const sid=parseSignedSession(req)
+    if(!sid)return null
+    const entry=activeSessions.get(sid)
+    const nowMs=Date.now()
+    if(!entry||entry.expiresAt<=nowMs){
+      if(entry)activeSessions.delete(sid)
+      return null
+    }
+    entry.lastSeenAt=nowMs
     return {kind:'session',sid,csrf:deriveCsrf(sid)}
   }
   const authenticateRequest=req=>{
@@ -517,7 +545,7 @@ export async function startPortalServer(opts={}){
   const actor=opts.actor||{id:env.CLAWBACK_ACTOR_ID||'local-maintainer',role:'maintainer',mode:opts.managedByGateway?'gateway':'standalone'}
   const managedByGateway=Boolean(opts.managedByGateway)
 
-  const repoMgr=await createRepoManager(dir,{actor,privateRepo,adapters:privateRepo?{reader,writer}:null})
+  const repoMgr=await createRepoManager(dir,{actor,privateRepo,allowLiveWrites:privateRepo?sandboxWriteEnabled:true,adapters:privateRepo?{reader,writer}:null})
   const jobs=createJobManager({maxConcurrent:2})
   let sandbox,practice,running,draftRunning
   let readinessCache=null
@@ -933,15 +961,21 @@ export async function startPortalServer(opts={}){
           return res.writeHead(401,{'Content-Type':'application/json'}).end(JSON.stringify({error:'Invalid or expired unlock code / Portal token. Ask Clawback in chat for a fresh unlock code.'}))
         }
         clearAuthFailures()
+        const nowMs=Date.now()
+        pruneSessions(nowMs)
         const sid=randomBytes(24).toString('hex')
         const sig=signSession(sid)
         const csrf=deriveCsrf(sid)
+        activeSessions.set(sid,{createdAt:nowMs,lastSeenAt:nowMs,expiresAt:nowMs+sessionTtlMs})
+        const maxAgeSec=Math.max(1,Math.floor(sessionTtlMs/1000))
         const isHttps=String(req.headers.origin||'').startsWith('https://')
-        const cookie=SESSION_COOKIE_NAME+'='+sid+'.'+sig+'; HttpOnly; SameSite=Strict; Path=/'+(isHttps?'; Secure':'')
+        const cookie=SESSION_COOKIE_NAME+'='+sid+'.'+sig+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+maxAgeSec+(isHttps?'; Secure':'')
         res.setHeader('Set-Cookie',cookie)
-        return send({ok:true,authenticated:true,csrf,method:validCode?'unlock_code':'token'})
+        return send({ok:true,authenticated:true,csrf,expiresAt:new Date(nowMs+sessionTtlMs).toISOString(),method:validCode?'unlock_code':'token'})
       }
       if(path==='/auth/logout'){
+        const sid=parseSignedSession(req)
+        if(sid)activeSessions.delete(sid)
         const isHttps=String(req.headers.origin||'').startsWith('https://')
         res.setHeader('Set-Cookie',SESSION_COOKIE_NAME+'=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'+(isHttps?'; Secure':''))
         return send({ok:true,authenticated:false})
@@ -1165,6 +1199,7 @@ export async function startPortalServer(opts={}){
     if(closed)return
     closed=true
     clearInterval(syncTimer)
+    activeSessions.clear()
     await new Promise(resolve=>server.close(()=>resolve()))
     try{practice?.close?.()}catch{}
     try{sandbox?.close?.()}catch{}
