@@ -3420,7 +3420,7 @@ test('v1.0.13 hardening: pinned read-only desk blocks connectRepo write escalati
   const afterExpire=await fetch(origin+'/queue',{headers:{Cookie:cookieHeader2}})
   assert.equal(afterExpire.status,401,'Expired session cookie must fail closed with 401')
 
-  // 3. CLAW.md declares bounded agent.tools with all 6 clawback_* tools + portal, and BOOTSTRAP.md handles plugins.allow recovery
+  // 3. CLAW.md declares bounded agent.tools with all 6 clawback_* tools + portal, and BOOTSTRAP.md guides clean 1-step ClawHub plugin install without manual plugins.allow edits
   const {readFileSync}=await import('node:fs')
   const clawMd=readFileSync(join(process.cwd(),'template','CLAW.md'),'utf8')
   for(const toolName of ['portal','clawback_queue','clawback_propose','clawback_review','clawback_recall','clawback_link_pr','clawback_unlock_code']){
@@ -3428,5 +3428,53 @@ test('v1.0.13 hardening: pinned read-only desk blocks connectRepo write escalati
   }
   assert.ok(!/^\s*-\s*(exec|gateway|plugins|write|edit)\s*$/m.test(clawMd),'CLAW.md should stay least-privilege without exec/gateway/plugins/write/edit')
   const bootstrapMd=readFileSync(join(process.cwd(),'template','BOOTSTRAP.md'),'utf8')
-  assert.ok(bootstrapMd.includes('plugins.allow')&&bootstrapMd.includes('main'),'BOOTSTRAP.md must guide users to their main agent when plugins.allow blocks setup')
+  assert.ok(bootstrapMd.includes('clawhub:@pollybot13/clawback-desk@1.0.14')&&bootstrapMd.includes('main'),'BOOTSTRAP.md must provide the exact publisher-qualified ClawHub plugin spec for main')
+  assert.ok(!bootstrapMd.includes('add "clawback" to plugins.allow'),'BOOTSTRAP.md should not instruct manual plugins.allow editing')
+})
+
+test('v1.0.14 regression: expandSeed keeps expanded exception/Separate candidates inside their clustered group without leaking them into top-level Inbox',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'clawback-v1014-inbox-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const repo='acme/expand-inbox'
+  const itemsByNum={
+    1:{number:1,title:'Add opt-in provider batch API support',body:'Seed issue requesting batch API support (see #2, #3, #4).',state:'open',updated_at:'2026-12-20T10:00:00Z',user:{login:'alice'},labels:[],html_url:'https://github.com/'+repo+'/issues/1'},
+    2:{number:2,title:'Sibling issue: support batch API status polling',body:'Follows up on #1.',state:'open',updated_at:'2026-12-20T11:00:00Z',user:{login:'bob'},labels:[],html_url:'https://github.com/'+repo+'/issues/2'},
+    3:{number:3,title:'Security advisory: migrate tar 8',body:'Security CVE unrelated to batch APIs.',state:'open',updated_at:'2026-12-20T12:00:00Z',user:{login:'carol'},labels:[{name:'security'}],html_url:'https://github.com/'+repo+'/issues/3'},
+    4:{number:4,title:'Separate credential entry flow in Discord',body:'Adjacent separate need.',state:'open',updated_at:'2026-12-20T13:00:00Z',user:{login:'dave'},labels:[],html_url:'https://github.com/'+repo+'/issues/4'},
+  }
+  const reader=async path=>{
+    if(path==='repos/'+repo)return {full_name:repo,private:false,default_branch:'main',permissions:{push:false}}
+    if(path.startsWith('search/issues'))return {items:[itemsByNum[1]]}
+    const issueM=path.match(/^repos\/acme\/expand-inbox\/issues\/(\d+)$/)
+    if(issueM)return itemsByNum[Number(issueM[1])]
+    const prM=path.match(/^repos\/acme\/expand-inbox\/pulls\/(\d+)$/)
+    if(prM)return {...itemsByNum[Number(prM[1])],head:{sha:'a'.repeat(40),ref:'feat-batch'},base:{ref:'main'},changed_files:2,additions:20,deletions:2}
+    if(path.endsWith('/timeline?per_page=100'))return []
+    if(path.includes('/comments'))return []
+    return []
+  }
+  const db=desk(dir,{reader,privateRepo:repo,allowLiveWrites:false})
+  t.after(()=>db.close())
+  await db.load({repo,limit:1,includePRs:true})
+  assert.equal(db.list().inbox.length,1)
+
+  const mockRun=async()=>JSON.stringify({
+    question:'Should background tasks support opt-in provider batch APIs?',
+    answer:'Add opt-in provider batch API support in a focused PR.',
+    summary:'Batch API seed with one implementing PR and two separate concerns.',
+    rows:[
+      {id:2,scope:'member',reason:'Directly implements #1'},
+      {id:3,scope:'exception',reason:'Protected security concern tied to batch runner.'},
+      {id:4,scope:'exception',reason:'Separate Discord credential flow.'}
+    ]
+  })
+  const expanded=await db.expandSeed({key:repo+'#1',includeSearch:false},{reader,run:mockRun})
+  assert.equal(expanded.members,1)
+  assert.equal(expanded.exceptions,2)
+
+  const state=db.list()
+  assert.equal(state.groups.length,1,'Seed expansion should form 1 clustered group')
+  assert.equal(state.groups[0].items.length,4,'Group should still show seed + member + both Separate items in context')
+  assert.equal(state.inbox.length,0,'Expanded Separate/Security candidates must NOT leak into top-level Inbox')
+  assert.equal(state.groups.length+state.inbox.length,1,'Total top-level Inbox count matches the 1 scanned seed, not 3')
 })

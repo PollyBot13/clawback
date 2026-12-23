@@ -928,7 +928,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
       {reader:override?.reader||activeReader,writer,saveSplit,markClosed,expectedAuthor:override?.expectedAuthor||null}
     )
   }
-  function saveHydratedPackets(repo,packets){
+  function saveHydratedPackets(repo,packets,{addToBatch=true}={}){
     if(!packets.length)return []
     const addedKeys=[]
     store.transaction(()=>{
@@ -957,16 +957,18 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
         store.upsertCase(p.key,data.version,data)
         addedKeys.push(p.key)
       }
-      const previous=store.latestBatch()
-      const repoPrefix=repo.toLowerCase()+'#'
-      const merged=[
-        ...packets.map(p=>p.key),
-        ...(previous?.keys||[]).filter(k=>k.startsWith(repoPrefix)&&!packets.some(p=>p.key===k))
-      ]
-      store.insertBatch({
-        repo,order:previous?.order||'oldest',limit:previous?.limit??10,startPage:previous?.startPage??1,
-        includePRs:true,at:now(),keys:merged
-      })
+      if(addToBatch){
+        const previous=store.latestBatch()
+        const repoPrefix=repo.toLowerCase()+'#'
+        const merged=[
+          ...packets.map(p=>p.key),
+          ...(previous?.keys||[]).filter(k=>k.startsWith(repoPrefix)&&!packets.some(p=>p.key===k))
+        ]
+        store.insertBatch({
+          repo,order:previous?.order||'oldest',limit:previous?.limit??10,startPage:previous?.startPage??1,
+          includePRs:true,at:now(),keys:merged
+        })
+      }
     })
     return addedKeys
   }
@@ -1080,7 +1082,7 @@ export function desk(dir,{practice=false,example=practice,reader,writer,privateR
     const rawItems=chosenMeta.map(m=>candById.get(m.id)?.rawItem).filter(Boolean)
     progress('Loading full evidence for '+rawItems.length+' related thread'+(rawItems.length===1?'':'s'))
     const packets=await hydratePackets(repo,rawItems,get,read,{concurrency:4,progress,signal:options.signal})
-    saveHydratedPackets(repo,packets)
+    saveHydratedPackets(repo,packets,{addToBatch:!createGroup})
 
     let group=targetGroup
     if(createGroup&&packets.length){
